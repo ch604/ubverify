@@ -1,0 +1,45 @@
+{
+  "defaults": {
+    "max_age_days": 8,
+    "required": ["config/**/*", "files/**/*", "dumps/**/*"],
+    "flat_files": ["files/**/*"],
+    "configs": ["config/**/*"],
+    "dumps": {
+      "postgres": ["dumps/pgsql/*"],
+      "mariadb": ["dumps/mariadb/*"],
+      "sqlite": ["dumps/sqlite/*"]
+    },
+    "images": {
+      "postgres": "postgres:17",
+      "mariadb": "mariadb:11"
+    }
+  },
+  "hosts": {
+    "host-a": {
+      "configs": ["config/**/*", "etc/**/*"]
+    },
+    "host-b": {
+      "required": ["var/www/**/*", "dumps/**/*"],
+      "flat_files": ["var/www/**/*"],
+      "configs": ["etc/nginx/conf.d/*"],
+      "dumps": {
+        "postgres": ["dumps/pgsql/*.psql.gz"],
+        "mariadb": [],
+        "sqlite": ["dumps/sqlite/*.sqlite"]
+      },
+      "images": {
+        "postgres": "postgres:15"
+      }
+    },
+    "host-c": {
+      "required": ["srv/app/**/*"],
+      "flat_files": ["srv/app/data/**/*"],
+      "configs": ["srv/app/config/*.yml"],
+      "dumps": {
+        "postgres": null,
+        "mariadb": null,
+        "sqlite": ["srv/app/dumps/db/*.sqlite"]
+      }
+    }
+  }
+}

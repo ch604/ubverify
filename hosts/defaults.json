@@ -1,0 +1,15 @@
+{
+  "max_age_days": 8,
+  "required": ["config/**/*", "files/**/*", "dumps/*", "this/one/specific/file", "this/one/specific/folder/**/*"],
+  "flat_files": ["files/**/*"],
+  "configs": ["config/**/*"],
+  "dumps": {
+    "postgres": ["dumps/*.psql"],
+    "mariadb": ["dumps/*.sql*"],
+    "sqlite": ["dumps/*.sqlite"]
+  },
+  "images": {
+    "postgres": "postgres:17",
+    "mariadb": "mariadb:10"
+  }
+}
