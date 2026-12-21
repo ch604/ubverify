@@ -1,0 +1,100 @@
+#!/bin/bash
+# script run before urbackup file backup
+# output will be logged to urbackup log
+# nonzero return code will cause backup to fail
+# args:
+#   $1 - 0 for full backup, 1 for incremental
+#   $2 - server token
+#   $3 - file backup group
+
+# back up containerized psql/sql, and dump sqlite dbs to a backup location.
+
+PGSQL_CONTAINERS=()
+declare -A PGSQL_ARGS
+
+MARIADB_CONTAINERS=()
+declare -A MARIADB_ARGS
+
+SQLITE_PATHS=()
+
+BACKUP_LOCATION="/home/db-backups"
+STARTTIME=$(date -u -Iseconds)
+RETENTION=5
+
+backup_pgsql() {
+	# return if no pgsql containers to back up
+	[[ -z "${PGSQL_CONTAINERS[0]}" ]] && return 0
+	local filename
+	for container in "${PGSQL_CONTAINERS[@]}"; do
+		if [[ "$(docker container inspect -f '{{.State.Running}}' "$container" 2> /dev/null)" != "true" ]]; then
+			echo "$container not running, skipping pgsql backup"
+			continue
+		fi
+		filename="${BACKUP_LOCATION}/${container}.${STARTTIME}.psql"
+		echo "backing up pgsql container $container to $filename"
+		touch "$filename"
+		chmod 600 "$filename"
+		if ! docker exec -i "$container" pg_dumpall "${PGSQL_ARGS[$container]}" > "$filename"; then
+			echo "pg_dumpall returned a non-zero exit code for $container! see $filename for output."
+		fi
+		rotate_backup "$filename"
+	done
+}
+
+backup_maria() {
+        # return if no mariadb containers to back up
+        [[ -z "${MARIADB_CONTAINERS[0]}" ]] && return 0
+        local filename
+        for container in "${MARIADB_CONTAINERS[@]}"; do
+                if [[ "$(docker container inspect -f '{{.State.Running}}' "$container" 2> /dev/null)" != "true" ]]; then
+                        echo "$container not running, skipping mariadb backup"
+                        continue
+                fi
+                filename="${BACKUP_LOCATION}/${container}.${STARTTIME}.sql"
+                echo "backing up mariadb container $container to $filename"
+                touch "$filename"
+                chmod 600 "$filename"
+                if ! docker exec -i "$container" mariadb-dump --all-databases "${MARIADB_ARGS[$container]}" > "$filename"; then
+                        echo "mariadbdump returned a non-zero exit code for $container! see $filename for output."
+                fi
+                rotate_backup "$filename"
+        done
+}
+
+backup_sqlite() {
+	# return if no sqlite files to back up
+	[[ -z "${SQLITE_PATHS[0]}" ]] && return 0
+	local filename nicepath
+	for path in "${SQLITE_PATHS[@]}"; do
+		nicepath=$(sed -e 's/\./_/g' -e 's/\//_/g' <<< "$path")
+		filename="${BACKUP_LOCATION}/${nicepath}.${STARTTIME}.sqlite"
+		echo "backing up sqlite file $path to $filename"
+		touch "$filename"
+		chmod 600 "$filename"
+		if ! sqlite3 "$path" .dump > "$filename"; then
+			echo "sqlite3 returned a non-zero exit code for $path! see $filename for output."
+		fi
+		rotate_backup "$filename"
+	done
+}
+
+rotate_backup() {
+	# error if no arg passed
+	[[ -z "$1" ]] && return 1
+	local backups
+	mapfile -t backups < <(find "$BACKUP_LOCATION" -type f -wholename "${filename%%\.*}*" -printf '%p\t%C@\n' | sort -r -k2 | awk '{print $1}')
+	if [ "${#backups[@]}" -gt "$RETENTION" ]; then
+		for i in "${backups[@]:${RETENTION}}"; do
+			echo "rotating backup $i"
+			[ -f "$i" ] && rm -f "$i"
+		done
+	fi
+}
+
+echo "Starting prefilebackup script"
+# shellcheck disable=SC2174
+mkdir -m700 -p "$BACKUP_LOCATION"
+backup_pgsql
+backup_maria
+backup_sqlite
+exit 0
