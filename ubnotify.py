@@ -12,6 +12,7 @@ Also sends a daily reminder when a client is stale, and runs ubverify.py drill
 in a background thread when the last drill is older than DRILL_MAX_AGE_DAYS
 (retries daily after a failed drill). No external cron or CI needed.
 """
+
 import json
 import os
 import shutil
@@ -49,9 +50,16 @@ def ntfy(title, body, priority="default", tags=""):
         return
     base = os.environ.get("NTFY_URL", "https://ntfy.sh").rstrip("/")
     req = urllib.request.Request(
-        f"{base}/{topic}", data=body.encode("utf-8"), method="POST",
-        headers={"Title": title, "Priority": priority, "Tags": tags,
-                 "Content-Type": "text/plain; charset=utf-8"})
+        f"{base}/{topic}",
+        data=body.encode("utf-8"),
+        method="POST",
+        headers={
+            "Title": title,
+            "Priority": priority,
+            "Tags": tags,
+            "Content-Type": "text/plain; charset=utf-8",
+        },
+    )
     tok = os.environ.get("NTFY_TOKEN", "")
     if tok:
         req.add_header("Authorization", f"Bearer {tok}")
@@ -76,8 +84,10 @@ def ts(epoch):
 def disk_free():
     try:
         du = shutil.disk_usage(BACKUP_ROOT)
-        return (f"{du.free / 2**30:.1f} GiB of {du.total / 2**30:.1f} GiB "
-                f"({100 * du.free / du.total:.0f}% free)")
+        return (
+            f"{du.free / 2**30:.1f} GiB of {du.total / 2**30:.1f} GiB "
+            f"({100 * du.free / du.total:.0f}% free)"
+        )
     except OSError as e:
         return f"unavailable ({e})"
 
@@ -85,7 +95,10 @@ def disk_free():
 def ubverify(*args, timeout=6 * 3600):
     return subprocess.run(
         [sys.executable, VERIFY_SCRIPT, *args],
-        capture_output=True, text=True, timeout=timeout)
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
 
 
 def run_verify(client):
@@ -94,8 +107,11 @@ def run_verify(client):
 
 def discover_clients():
     try:
-        return sorted(p.name for p in BACKUP_ROOT.iterdir()
-                      if p.is_dir() and not p.name.startswith("."))
+        return sorted(
+            p.name
+            for p in BACKUP_ROOT.iterdir()
+            if p.is_dir() and not p.name.startswith(".")
+        )
     except OSError:
         return []
 
@@ -116,6 +132,7 @@ def save_state(state):
 
 # ---------------------------------------------------------- restore drill
 
+
 def read_last_drill():
     try:
         return json.loads(LAST_DRILL.read_text())
@@ -125,8 +142,9 @@ def read_last_drill():
 
 def write_last_drill(ok, detail):
     STATE_DIR.mkdir(parents=True, exist_ok=True)
-    LAST_DRILL.write_text(json.dumps(
-        {"time": int(time.time()), "ok": bool(ok), "detail": detail}))
+    LAST_DRILL.write_text(
+        json.dumps({"time": int(time.time()), "ok": bool(ok), "detail": detail})
+    )
 
 
 def do_drill():
@@ -136,8 +154,9 @@ def do_drill():
         try:
             r = ubverify("drill", "--client", c, "--no-notify")
             ok = r.returncode == 0
-            fails = [ln.strip() for ln in r.stdout.splitlines()
-                     if ln.startswith("FAIL")]
+            fails = [
+                ln.strip() for ln in r.stdout.splitlines() if ln.startswith("FAIL")
+            ]
             lines.append(f"{c}: " + ("OK" if ok else "FAILED"))
             lines += [f"  {f}" for f in fails[:4]]
             ok_all = ok_all and ok
@@ -148,9 +167,12 @@ def do_drill():
         write_last_drill(False, "no clients found")
         return
     write_last_drill(ok_all, "\n".join(lines[:20]))
-    ntfy("Monthly restore drill: " + ("OK" if ok_all else "FAILED"),
-         "\n".join(lines[:12]) or "(no detail)", "low" if ok_all else "high",
-         "white_check_mark" if ok_all else "warning")
+    ntfy(
+        "Monthly restore drill: " + ("OK" if ok_all else "FAILED"),
+        "\n".join(lines[:12]) or "(no detail)",
+        "low" if ok_all else "high",
+        "white_check_mark" if ok_all else "warning",
+    )
     log("restore drill finished: " + ("OK" if ok_all else "FAILED"))
 
 
@@ -166,7 +188,7 @@ def maybe_start_drill(state, now):
     elif last.get("ok"):
         due = now - int(last.get("time", 0)) > DRILL_MAX_AGE_DAYS * 86400
     else:
-        due = now - int(last.get("time", 0)) > 86400      # daily retry after failure
+        due = now - int(last.get("time", 0)) > 86400  # daily retry after failure
     if not due:
         return
     if now - state.get("drill_alert", 0) > 86400:
@@ -182,6 +204,7 @@ def maybe_start_drill(state, now):
 
 
 # ---------------------------------------------------------------- polling
+
 
 def poll_once(server, state):
     now = time.time()
@@ -216,50 +239,73 @@ def poll_once(server, state):
             if bool(c.file_ok):
                 r = run_verify(name)
                 if r.returncode == 0:
-                    ntfy(f"Backup complete: {name}",
-                         "\n".join(summary + ["Content verification: OK"]),
-                         "low", "white_check_mark,floppy_disk")
+                    ntfy(
+                        f"Backup complete: {name}",
+                        "\n".join(summary + ["Content verification: OK"]),
+                        "low",
+                        "white_check_mark,floppy_disk",
+                    )
                 else:
                     tail = (r.stdout + "\n" + r.stderr)[-700:].strip()
-                    ntfy(f"Backup verify FAILED: {name}",
-                         "\n".join(summary + ["Content verification: FAILED", tail]),
-                         "high", "warning")
+                    ntfy(
+                        f"Backup verify FAILED: {name}",
+                        "\n".join(summary + ["Content verification: FAILED", tail]),
+                        "high",
+                        "warning",
+                    )
             else:
-                ntfy(f"Backup FAILED: {name}",
-                     "\n".join(summary +
-                               ["UrBackup reported errors for this file backup."]),
-                     "high", "warning")
+                ntfy(
+                    f"Backup FAILED: {name}",
+                    "\n".join(
+                        summary + ["UrBackup reported errors for this file backup."]
+                    ),
+                    "high",
+                    "warning",
+                )
 
         if lbi > prev["lbi"]:
             prev["lbi"] = lbi
             u = usage.get(name)
-            body = "\n".join([
-                f"Host: {name}",
-                f"Image backup: {ts(lbi)}",
-                f"Stored backups for host: {getattr(u, 'files', '?')} file, "
-                f"{getattr(u, 'images', '?')} image",
-                f"Disk free: {disk_free()}",
-            ])
+            body = "\n".join(
+                [
+                    f"Host: {name}",
+                    f"Image backup: {ts(lbi)}",
+                    f"Stored backups for host: {getattr(u, 'files', '?')} file, "
+                    f"{getattr(u, 'images', '?')} image",
+                    f"Disk free: {disk_free()}",
+                ]
+            )
             if bool(c.image_ok):
-                ntfy(f"Image backup complete: {name}", body,
-                     "low", "white_check_mark,cd")
+                ntfy(
+                    f"Image backup complete: {name}", body, "low", "white_check_mark,cd"
+                )
             else:
-                ntfy(f"Image backup FAILED: {name}",
-                     body + "\nUrBackup reported errors for this image backup.",
-                     "high", "warning")
+                ntfy(
+                    f"Image backup FAILED: {name}",
+                    body + "\nUrBackup reported errors for this image backup.",
+                    "high",
+                    "warning",
+                )
 
-        if lb and now - lb > STALE_DAYS * 86400 \
-                and now - prev.get("stale_alert", 0) > 86400:
+        if (
+            lb
+            and now - lb > STALE_DAYS * 86400
+            and now - prev.get("stale_alert", 0) > 86400
+        ):
             prev["stale_alert"] = now
-            ntfy(f"Backup overdue: {name}",
-                 f"Last file backup: {ts(lb)} (threshold {STALE_DAYS} days).",
-                 "default", "hourglass")
+            ntfy(
+                f"Backup overdue: {name}",
+                f"Last file backup: {ts(lb)} (threshold {STALE_DAYS} days).",
+                "default",
+                "hourglass",
+            )
 
     maybe_start_drill(state, now)
 
 
 def connect():
     from urbackup_api import urbackup_server_typed
+
     s = urbackup_server_typed(API_URL, API_USER, API_PASS)
     if not s.login():
         raise RuntimeError("UrBackup login failed (check URBACKUP_USER/URBACKUP_PASS)")
@@ -273,8 +319,10 @@ def main():
         log("urbackup-server-web-api-wrapper is not installed")
         return 1
     STATE_DIR.mkdir(parents=True, exist_ok=True)
-    log(f"starting: api={API_URL} poll={POLL}s topic_set={bool(os.environ.get('NTFY_TOPIC'))} "
-        f"drill_enable={DRILL_ENABLE} drill_max_age_days={DRILL_MAX_AGE_DAYS}")
+    log(
+        f"starting: api={API_URL} poll={POLL}s topic_set={bool(os.environ.get('NTFY_TOPIC'))} "
+        f"drill_enable={DRILL_ENABLE} drill_max_age_days={DRILL_MAX_AGE_DAYS}"
+    )
     server, last_err_alert = None, 0.0
     while True:
         try:
@@ -289,8 +337,12 @@ def main():
             server = None
             if time.time() - last_err_alert > 6 * 3600:
                 last_err_alert = time.time()
-                ntfy("UrBackup notifier error",
-                     f"{type(e).__name__}: {e}", "high", "warning")
+                ntfy(
+                    "UrBackup notifier error",
+                    f"{type(e).__name__}: {e}",
+                    "high",
+                    "warning",
+                )
         time.sleep(POLL)
 
 
