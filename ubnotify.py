@@ -31,8 +31,8 @@ DRILL_ENABLE = os.environ.get("DRILL_ENABLE", "0") == "1"
 DRILL_MAX_AGE_DAYS = int(os.environ.get("DRILL_MAX_AGE_DAYS", "35"))
 DRILL_RETRY_HOURS = int(os.environ.get("DRILL_RETRY_HOURS", "24"))
 FREE_SPACE_PATH = os.environ.get("FREE_SPACE_PATH", str(ub.BACKUP_ROOT.parent))
-STATE_FILE = str(ub.STATE_DIR / "notifier.json")
-UBVERIFY = str(ub.BASE_DIR / "ubverify.py")
+STATE_FILE = ub.STATE_DIR / "notifier.json"
+UBVERIFY = ub.BASE_DIR / "ubverify.py"
 
 
 def log(msg):

@@ -21,9 +21,9 @@ BASE_DIR = Path(__file__).resolve().parent  # dir containing ubverify.py
 BACKUP_ROOT = Path(os.environ.get("BACKUP_ROOT", "/backups"))
 MANIFEST = os.environ.get("MANIFEST", "/opt/ubverify/manifest.json")
 MIN_AGE_MIN = int(os.environ.get("MIN_AGE_MIN", "10"))
-STATE_DIR = "/state"
-DRILL_DIR = "/restore-drill"
-REPORT_DIR = "/reports"
+STATE_DIR = Path("/state")
+DRILL_DIR = Path("/restore-drill")
+REPORT_DIR = Path("/reports")
 
 # Scan window for text-dump probes (MiB). 0 = unlimited.
 SCAN_LIMIT = int(os.environ.get("SCAN_LIMIT_MB", "64")) * 2**20

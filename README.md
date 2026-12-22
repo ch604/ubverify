@@ -326,9 +326,6 @@ but are exposed anyway:
 | --- | --- | --- |
 | `FREE_SPACE_PATH` | `BACKUP_ROOT` | The path to check for disk usage reports |
 | `BACKUP_TS_PATTERN` | `^\d{6}-\d{4}$` | timestamp format for UrBackup client folders |
-| `DRILL_DIR` | `/restore-drill` | scratch directory for restore drills |
-| `REPORT_DIR` | `/reports` | where JUnit XML reports are written |
-| `STATE_DIR` | `/state` | tracking state (`notifier.json`) |
 
 ## Scheduling
 
