@@ -1,17 +1,15 @@
-FROM python:3.14-slim
+FROM python:3.14-alpine
 
-ENV PYTHONUNBUFFERED=1
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 
 # postgresql-client provides pg_restore / psql for validating and drilling dumps
 # mariadb-client provides mariadb client for drilling MariaDB dumps
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
+RUN apk add --no-cache \
       ca-certificates \
       postgresql-client \
       mariadb-client \
-      docker.io \
-      tzdata less procps \
-    && rm -rf /var/lib/apt/lists/*
+      docker-cli \
+      tzdata less procps-ng
 
 COPY requirements.txt /requirements.txt
 RUN python -m pip install --no-cache-dir -r /requirements.txt

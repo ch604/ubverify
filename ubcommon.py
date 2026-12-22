@@ -239,6 +239,8 @@ def load_manifest_file(path):
 def load_manifest(path):
     """Load the manifest file (defaults+hosts) or a directory of per-host files."""
     p = Path(path)
+    if p.is_file() and p.stat().st_size == 0:
+        raise ManifestError(f"manifest not found (empty file): {p}")
     if p.is_dir():
         dfl = {}
         dp = p / "defaults.json"

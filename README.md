@@ -364,6 +364,11 @@ The container schedules itself; nothing external is required.
 
 ## Troubleshooting
 
+- `IsADirectoryError` on container startup
+  - Docker will create a directory if you add a volume which doesnt already have a local
+    path, so your `/opt/ubverify/manifest.json` may have been created as a folder. Delete
+    this folder, create a real manifest.json, and then restart the container.
+
 - `required <pattern>: 0 file(s)` although the directory has files
   - The pattern matched directories, not files. `dir/**` yields directories only; use
     `dir/**/*`. The verifier rejects `/**` patterns outright. To see where files actually
