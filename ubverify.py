@@ -35,6 +35,7 @@ uncompressed extension.
 
 import argparse
 import configparser
+import crossplane
 import gzip
 import hashlib
 import json
@@ -45,9 +46,11 @@ import sqlite3
 import subprocess
 import sys
 import time
+import tomllib
 import urllib.request
 import uuid
 import xml.etree.ElementTree as ET
+import yaml
 from pathlib import Path
 
 BACKUP_ROOT = Path(os.environ.get("BACKUP_ROOT", "/backups"))
@@ -57,7 +60,7 @@ DRILL_DIR = Path(os.environ.get("DRILL_DIR", "/drill"))
 REPORT_DIR = Path(os.environ.get("REPORT_DIR", "/reports"))
 MIN_AGE_MIN = int(os.environ.get("MIN_AGE_MIN", "10"))
 TS_RE = re.compile(r"^\d{6}-\d{4}$")
-STRICT_CONF = {".json", ".toml", ".ini", ".cfg", ".yaml", ".yml", ".xml"}
+STRICT_CONF = {".json", ".toml", ".ini", ".cfg", ".yaml", ".yml", ".xml", ".conf"}
 DRILL_MAX_AGE_DAYS = int(os.environ.get("DRILL_MAX_AGE_DAYS", "35"))
 GZIP_MAGIC = b"\x1f\x8b"
 
@@ -507,18 +510,17 @@ def parse_config(f):
         if ext == ".json":
             json.loads(text)
         elif ext == ".toml":
-            import tomllib
-
             tomllib.loads(text)
         elif ext in (".ini", ".cfg"):
             cp = configparser.ConfigParser(interpolation=None, strict=False)
             cp.read_string(text)
         elif ext in (".yaml", ".yml"):
-            import yaml
-
             list(yaml.safe_load_all(text))
         elif ext == ".xml":
             ET.fromstring(text)
+        elif ext == ".conf":
+            if crossplane.parse(text)['status'] == 'failed':
+                raise SyntaxError("Invalid nginx config syntax")
     except Exception as e:
         return f"{type(e).__name__}: {e}"
     return None

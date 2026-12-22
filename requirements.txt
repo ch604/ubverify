@@ -1,3 +1,4 @@
+crossplane
 pyyaml
 toml
 urbackup-server-web-api-wrapper==0.11
