@@ -59,7 +59,6 @@ STATE_DIR = Path(os.environ.get("STATE_DIR", "/state"))
 DRILL_DIR = Path(os.environ.get("DRILL_DIR", "/drill"))
 REPORT_DIR = Path(os.environ.get("REPORT_DIR", "/reports"))
 MIN_AGE_MIN = int(os.environ.get("MIN_AGE_MIN", "10"))
-TS_RE = re.compile(r"^\d{6}-\d{4}$")
 STRICT_CONF = {".json", ".toml", ".ini", ".cfg", ".yaml", ".yml", ".xml", ".conf"}
 DRILL_MAX_AGE_DAYS = int(os.environ.get("DRILL_MAX_AGE_DAYS", "35"))
 GZIP_MAGIC = b"\x1f\x8b"
@@ -79,6 +78,38 @@ LIST_FIELDS = ("required", "flat_files", "configs")
 SECTION_KEYS = {"max_age_days", "required", "flat_files", "configs", "dumps", "images"}
 DUMP_KINDS = ("postgres", "mariadb", "sqlite")
 IMAGE_KEYS = ("postgres", "mariadb")
+
+DUMP_EXTS = (".gz", ".psql", ".sql", ".sqlite", ".dump", ".bak", ".txt")
+
+# Default timestamp pattern for UrBackup directories, matches YYMMDD-HHMM (e.g. 261221-1459)
+DEFAULT_TS_RE = r"^\d{6}-\d{4}$"
+# Default timestamp pattern for sql dump filenames. Must define named groups 'prefix' and 'ts'. Default matches YYYY-MM-DDTHH:MM:SS+SS:SS (e.g. 2026-12-21T19:59:55+00:00)
+DEFAULT_DUMP_TS_RE = (
+    r"^(?P<prefix>.+?)\.(?P<ts>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[^.]+)$"
+)
+
+
+def _compile_pattern(raw, env_name, required_groups=()):
+    try:
+        rx = re.compile(raw)
+    except re.error as e:
+        raise SystemExit(f"{env_name} is not a valid regex: {e}")
+    missing = [g for g in required_groups if g not in rx.groupindex]
+    if missing:
+        raise SystemExit(
+            f"{env_name} must define named group(s) {missing}; got {raw!r}"
+        )
+    return rx
+
+
+TS_RE = _compile_pattern(
+    os.environ.get("BACKUP_TS_PATTERN", DEFAULT_TS_RE), "BACKUP_TS_PATTERN"
+)
+DUMP_TS_RE = _compile_pattern(
+    os.environ.get("DUMP_TS_PATTERN", DEFAULT_DUMP_TS_RE),
+    "DUMP_TS_PATTERN",
+    required_groups=("prefix", "ts"),
+)
 
 
 def log(msg):
@@ -497,6 +528,49 @@ def materialize(src, dst):
     return dst
 
 
+# ------------------------------------------- latest dump per database
+
+
+def dump_name_parts(path):
+    """('docmost-db', '2026-12-21T19:59:55+00:00') from
+    'docmost-db.2026-12-21T19:59:55+00:00.psql.gz'. Unparseable -> (name, '')."""
+    name, low, stripped = path.name, path.name.lower(), True
+    while stripped:
+        stripped = False
+        for ext in DUMP_EXTS:
+            if low.endswith(ext):
+                name, low, stripped = name[: -len(ext)], low[: -len(ext)], True
+                break
+    m = DUMP_TS_RE.match(name)
+    if m:
+        return m.group("prefix"), m.group("ts")
+    return name, ""
+
+
+def latest_per_prefix(files, group, kind):
+    """Keep the newest file per database; return (latest, skipped)."""
+    groups = {}
+    for f in files:
+        prefix, ts = dump_name_parts(f)
+        groups.setdefault(prefix, []).append((ts, f.stat().st_mtime, f))
+    latest, skipped = [], []
+    for prefix in sorted(groups):
+        ordered = [
+            f
+            for _, _, f in sorted(groups[prefix], key=lambda t: (t[0], t[1], t[2].name))
+        ]
+        latest.append(ordered[-1])
+        skipped.extend(ordered[:-1])
+    if skipped:
+        log(
+            f"[{group}] {kind}: checking latest dump per database, skipping "
+            f"{len(skipped)} older dump(s): "
+            + ", ".join(p.name for p in skipped[:5])
+            + (" ..." if len(skipped) > 5 else "")
+        )
+    return latest, skipped
+
+
 def parse_config(f):
     try:
         raw = f.read_bytes()
@@ -594,9 +668,9 @@ def check_configs(root, patterns, checks, group):
 
 def check_postgres(files, checks, group):
     if not files:
-        return checks.add(
-            group, "postgres dump present", False, "no files matched manifest patterns"
-        )
+        log(f"[{group}] postgres dumps not configured or empty; skipping")
+        return
+    files, _ = latest_per_prefix(files, group, "postgres")
     for f in files:
         if read_head(f, 5) == b"PGDMP":  # custom format
             r = subprocess.run(
@@ -633,9 +707,9 @@ def check_postgres(files, checks, group):
 
 def check_mariadb(files, checks, group):
     if not files:
-        return checks.add(
-            group, "mariadb dump present", False, "no files matched manifest patterns"
-        )
+        log(f"[{group}] mariadb dumps not configured or empty; skipping")
+        return
+    files, _ = latest_per_prefix(files, group, "mariadb")
     for f in files:
         head = read_head(f, 8192)
         tail = read_tail(f)
@@ -652,9 +726,9 @@ def check_mariadb(files, checks, group):
 
 def check_sqlite(files, checks, group):
     if not files:
-        return checks.add(
-            group, "sqlite dump present", False, "no files matched manifest patterns"
-        )
+        log(f"[{group}] sqlite dumps not configured or empty; skipping")
+        return
+    files, _ = latest_per_prefix(files, group, "sqlite")
     for f in files:
         if read_head(f, 16).startswith(b"SQLite format 3"):
             try:

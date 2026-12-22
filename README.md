@@ -66,13 +66,12 @@ Two processes run inside `ubverify`:
    docker compose logs -f ubverify
    ```
 
-   The first run seeds tracking state from the current backup list and does not notify for past backups. Notifications start with the next completed
-   backup.
+   The first run seeds tracking state from the current backup list and does not notify for past backups. Notifications start with the next completed backup.
 
 4. **Run one drill by hand** before trusting the schedule:
 
    ```bash
-   docker run --rm ghcr.io/ch604/ubverify:latest \
+   docker exec -ti ubverify \
      python3 /opt/ubverify/ubverify.py drill --client host-a --keep-workdir
    ```
 
@@ -89,7 +88,7 @@ The short version:
 - `--manifest PATH` takes a single JSON file (`defaults` + `hosts`) or a directory (`defaults.json`, `<client>.json`).
 - Per-host sections deep-merge over defaults; objects merge per key (one dump kind, one image), arrays and scalars replace wholesale.
 - `[]` (or an absent key) disables that check.
-- Patterns are relative to `/backups/<client>/<YYMMDD-HHMMSS>/`, use `/` separators, and must end in `/**/*` to match files at any depth. `/**`
+- Patterns are relative to `/backups/<client>/<YYMMDD-HHMM>/`, use `/` separators, and must end in `/**/*` to match files at any depth. `/**`
   matches directories only and is rejected.
 - Exit status: `0` passed, `1` check failures, `2` manifest invalid.
 
@@ -122,7 +121,7 @@ Notification failures are logged and never stop the daemon.
 
 | Group | Check | Passes when |
 | --- | --- | --- |
-| `structure` | `backup selected` | the chosen `<YYMMDD-HHMMSS>` directory exists |
+| `structure` | `backup selected` | the chosen `<YYMMDD-HHMM>` directory exists |
 | `structure` | `required <pattern>` | at least one **file** matches each `required` pattern |
 | `files` | `flat files non-empty` | `flat_files` matches at least one file and none is 0 bytes; reports file count and total MiB |
 | `files` | `flat files freshness` | newest matched file is within `max_age_days` (warn, not fail) |
@@ -163,6 +162,8 @@ success. The monthly drill is scheduled by `ubnotify.py`: if `DRILL_ENABLE=1` an
 
 ## CLI usage
 
+Pipe these into your docker container with `docker exec -ti ubverify` before the `python3` command string.
+
 ```bash
 python3 ubverify.py verify  [--client NAME] [--manifest PATH] [--pick latest|oldest]
                             [--min-age MIN] [--junit PATH] [--no-notify]
@@ -202,7 +203,7 @@ Set in `ubverify.env` and passed via `env_file:`. Portainer users should integra
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `BACKUP_ROOT` | `/backups` | root of the backup tree: `<root>/<client>/<YYMMDD-HHMMSS>/` |
+| `BACKUP_ROOT` | `/backups` | root of the backup tree: `<root>/<client>/<YYMMDD-HHMM>/` |
 | `MANIFEST` | `/opt/ubverify/manifest.json` | manifest file or directory; `--manifest` overrides |
 | `IGNORE_CLIENT_DIRS` | *(unset)* | comma-separated extra directory names under `BACKUP_ROOT` to treat as server-internal rather than clients |
 | `MIN_AGE_MIN` | 10 | time (in minutes) backup directory must be untouched before it counts as settled |
@@ -215,14 +216,16 @@ Set in `ubverify.env` and passed via `env_file:`. Portainer users should integra
 | `URBACKUP_API` | `http://127.0.0.1:55414` | UrBackup API base URL |
 | `URBACKUP_USER` / `URBACKUP_PASS` | *(unset)* | API credentials; anonymous login is tried first, an admin account is the reliable path |
 | `POLL_SECONDS` | 60 | API poll interval (in seconds) |
+| `DUMP_TS_PATTERN` | *(unset)* | regex timestamp format for parsing database backups. Default matches output of `date -u -Iseconds`. |
 
 Some variables do not need to be customized, but are exposed anyway:
 
-| Variable | Default | Used by | Meaning |
+| Variable | Default | Meaning |
 | --- | --- | --- | --- |
-| `STATE_DIR` | `/state` | both | tracking state and `last_drill.json` |
-| `DRILL_DIR` | `/drill` | verify | scratch directory for the drill |
-| `REPORT_DIR` | `/reports` | verify | JUnit output directory |
+| `STATE_DIR` | `/state` | tracking state and `last_drill.json` |
+| `DRILL_DIR` | `/drill` | scratch directory for the drill |
+| `REPORT_DIR` | `/reports` | JUnit output directory |
+| `BACKUP_TS_PATTERN` | `^\d{6}-\d{4}$` | timestamp format for UrBackup client folders |
 
 ## Scheduling
 
