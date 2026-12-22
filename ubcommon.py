@@ -120,6 +120,7 @@ SECTION_KEYS = {
     "required",
     "flat_files",
     "configs",
+    "nginx_configs",
     "dumps",
     "images",
 }
@@ -174,7 +175,7 @@ def validate_section(cfg, label, errs):
         ):
             errs.append(f"{label}: {key} must be a positive number")
 
-    for key in ("required", "flat_files", "configs"):
+    for key in ("required", "flat_files", "configs", "nginx_configs"):
         v = cfg.get(key)
         if v is None:
             continue

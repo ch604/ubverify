@@ -1,2 +1,3 @@
+crossplane==0.5.8
 pyyaml==6.0.5
 urbackup-server-web-api-wrapper==0.11

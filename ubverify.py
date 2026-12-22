@@ -26,6 +26,7 @@ import uuid
 import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 
+import crossplane
 import yaml
 
 from ubcommon import (
@@ -95,6 +96,10 @@ STRICT_CONF = {".json", ".toml", ".ini", ".cfg", ".yaml", ".yml", ".xml"}
 
 
 def parse_config(f):
+    """Parse a config file by extension; return an error or None. Files with
+    other extensions are not parsed."""
+    if f.suffix.lower() not in STRICT_CONF:
+        return None
     try:
         raw = f.read_bytes()
     except OSError as e:
@@ -156,28 +161,51 @@ def check_flat(root, patterns, checks, group, max_age_days=None):
         )
 
 
-def check_configs(root, patterns, checks, group):
-    if not patterns:
-        log(f"[{group}] configs not configured or empty; skipping")
-        return
-    files = expand(root, patterns)
-    if not files:
-        checks.add(group, "configs present", False, "no files matched")
-        return
-    bad = []
-    for f in files:
-        if f.stat().st_size == 0:
-            bad.append(f"{f.relative_to(root)}: empty")
-        elif f.suffix.lower() in STRICT_CONF:
-            err = parse_config(f)
+def parse_nginx(f):
+    """Syntax-check one nginx file; return an error or None. Includes are not
+    followed and context is not checked, so site files and snippets work alone."""
+    try:
+        with open(f, "rb") as fh:
+            if any(b"\x00" in chunk for chunk in iter(lambda: fh.read(1 << 20), b"")):
+                return "looks binary (contains NUL bytes)"
+        result = crossplane.parse(
+            str(f), single=True, check_ctx=False, check_args=False
+        )
+    except Exception as e:
+        return f"{type(e).__name__}: {e}"
+    if result["status"] == "ok":
+        return None
+    errors = [e["error"].replace(f" in {f}:", " on line ") for e in result["errors"]]
+    # crossplane reports a directive cut off by the end of the file as ""
+    return errors[0] or "unexpected end of file, unterminated directive"
+
+
+# manifest key -> function returning an error message or None for one file
+CONFIG_PARSERS = {"configs": parse_config, "nginx_configs": parse_nginx}
+
+
+def check_configs(root, cfg, checks, group):
+    for key, parse in CONFIG_PARSERS.items():
+        label = key.replace("_", " ")
+        patterns = cfg_patterns(cfg, key)
+        if not patterns:
+            log(f"[{group}] {key} not configured or empty; skipping")
+            continue
+        files = expand(root, patterns)
+        if not files:
+            checks.add(group, f"{label} present", False, "no files matched")
+            continue
+        bad = []
+        for f in files:
+            err = "empty" if f.stat().st_size == 0 else parse(f)
             if err:
                 bad.append(f"{f.relative_to(root)}: {err}")
-    checks.add(
-        group,
-        "configs valid",
-        not bad,
-        f"{len(files)} file(s)" if not bad else "; ".join(bad[:5]),
-    )
+        checks.add(
+            group,
+            f"{label} valid",
+            not bad,
+            f"{len(files)} file(s)" if not bad else "; ".join(bad[:5]),
+        )
 
 
 def select_dumps(root, cfg, kind, checks, group):
@@ -323,7 +351,7 @@ def verify_backup(root, cfg, checks):
         "files",
         max_age_days=cfg.get("max_age_days"),
     )
-    check_configs(root, cfg_patterns(cfg, "configs"), checks, "configs")
+    check_configs(root, cfg, checks, "configs")
     check_dumps(root, cfg, checks, "dumps")
 
 
@@ -395,7 +423,7 @@ def drill_container(kind, image, env, ready_cmd):
 
 
 def drill_flat(root, cfg, checks, group, work):
-    pats = cfg_patterns(cfg, "flat_files") + cfg_patterns(cfg, "configs")
+    pats = [p for k in ("flat_files", *CONFIG_PARSERS) for p in cfg_patterns(cfg, k)]
     if not pats:
         log(f"[{group}] no flat_files/configs configured; skipping file restore")
         return
@@ -416,8 +444,7 @@ def drill_flat(root, cfg, checks, group, work):
         f"{copied} file(s) copied"
         + (f"; checksum mismatch: {mismatched[:5]}" if mismatched else ""),
     )
-    if cfg_patterns(cfg, "configs"):
-        check_configs(dst_root, cfg_patterns(cfg, "configs"), checks, group)
+    check_configs(dst_root, cfg, checks, group)
 
 
 def query_count(*cmd):

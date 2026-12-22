@@ -22,6 +22,7 @@
       "required": ["var/www/**/*", "dumps/**/*"],
       "flat_files": ["var/www/**/*"],
       "configs": ["etc/myapp/conf/*.ini"],
+      "nginx_configs": ["etc/nginx/nginx.conf", "etc/nginx/sites-available/*"],
       "dumps": {
         "postgres": ["dumps/pgsql/*.psql.gz"],
         "mariadb": [],

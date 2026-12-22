@@ -61,6 +61,7 @@ lines.
 | `required` | array of globs | `[]` | structure | For each pattern: at least one matching **file** must exist. |
 | `flat_files` | array of globs | `[]` | files | At least one matching file must exist, none may be 0 bytes; reports file count and total size. |
 | `configs` | array of globs | `[]` | configs | Matching files must exist and be non-empty; `.json`, `.toml`, `.ini`, `.cfg`, `.yaml`, `.yml`, `.xml` must parse. |
+| `nginx_configs` | array of globs | `[]` | configs | Matching files must exist, be non-empty and have valid nginx syntax, whatever their extension (see below). |
 | `dumps.postgres` | array of globs | `[]` | dumps | Each matching file must be a Postgres dump (see below). |
 | `dumps.mariadb` | array of globs | `[]` | dumps | Each matching file must be a MariaDB/MySQL dump. |
 | `dumps.sqlite` | array of globs | `[]` | dumps | Each matching file must be a SQLite database (or SQL dump). |
@@ -100,6 +101,29 @@ A file matched by a dump glob that does not meet its check **fails**, so keep ea
 limited to files of that kind. Files ending in `.gz` are decompressed transparently for
 every check and for the drill.
 
+### nginx configs
+
+nginx files have their own key because `.conf` is used by many other programs and site
+files often have no extension at all:
+
+```json
+"nginx_configs": [
+  "etc/nginx/nginx.conf",
+  "etc/nginx/conf.d/*.conf",
+  "etc/nginx/sites-available/*"
+]
+```
+
+- Each file is parsed on its own, so site files and snippets are fine. Includes are not
+  followed; list every file you want checked.
+- Every matched file must be nginx syntax. Avoid `etc/nginx/**/*`, which also matches
+  certificates, `.htpasswd` files and the like.
+- Use `sites-available`, not `sites-enabled`. The latter usually holds symlinks to
+  absolute paths, which do not resolve inside the backup.
+- Only syntax is checked. A missing certificate, a misspelled directive or a wrong
+  argument is not detected; that needs `nginx -t` on the host. A missing `;` is only
+  caught when the text after it no longer parses.
+
 ## Glob rules
 
 Patterns are matched with Python's `pathlib.Path.glob` against the backup directory of
@@ -135,8 +159,8 @@ Examples:
 
 ## Type strictness
 
-List fields (`required`, `flat_files`, `configs`, `dumps.*`) must be real JSON arrays of
-strings:
+List fields (`required`, `flat_files`, `configs`, `nginx_configs`, `dumps.*`) must be
+real JSON arrays of strings:
 
 | Written as | Result |
 | --- | --- |
@@ -180,8 +204,8 @@ The effective config for a client is `defaults` deep-merged with the client's se
 
 `ubverify.py drill` uses the same keys:
 
-- `flat_files` + `configs` are copied to a scratch directory and checksummed against the
-  backup, then the copied config files are parsed again.
+- `flat_files`, `configs` and `nginx_configs` are copied to a scratch directory and
+  checksummed against the backup, then the copied config files are parsed again.
 - Each file matched by `dumps.postgres` / `dumps.mariadb` is restored into a throwaway
   container from `images.postgres` / `images.mariadb`; the table count must be above zero.
 - Files matched by `dumps.sqlite` are imported/opened in-process and queried.

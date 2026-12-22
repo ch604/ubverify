@@ -192,6 +192,7 @@ group element helps to identify related log lines.
 | `files` | `flat files non-empty` | `flat_files` matches at least one file and none is 0 bytes; reports file count and total MiB |
 | `files` | `flat files freshness` | newest matched file is within `max_age_days` (warn, not fail) |
 | `configs` | `configs valid` | files exist, none is empty, and syntax for `.json`/`.toml`/`.ini`/`.cfg`/`.yaml`/`.yml`/`.xml` files parse |
+| `configs` | `nginx configs valid` | files matched by `nginx_configs` exist, none is empty, and all have valid nginx syntax |
 | `dumps` | `postgres <file>` | custom format (`PGDMP`) lists ≥1 `TABLE` and `pg_restore` can read it to the end; plain SQL contains `CREATE TABLE` and the `dump complete` trailer |
 | `dumps` | `mariadb <file>` | `MariaDB dump` header, `CREATE TABLE`, and `Dump completed` trailer |
 | `dumps` | `sqlite <file>` | binary DB passes `PRAGMA integrity_check` with ≥1 table; text `.dump` contains `CREATE TABLE` and ends with `COMMIT;` |
@@ -222,6 +223,9 @@ Notes:
   checks and for the drill.
 - Config files are checked for a NUL byte in the header (binary file with a config extension)
   before parsing.
+- nginx files are checked for syntax only: truncation, unbalanced braces or quotes, and
+  an unterminated last directive. This is not `nginx -t`: includes, certificates,
+  directive names and arguments are not checked. See [nginx configs](manifest.md#nginx-configs).
 - Checks that are disabled (`[]` or absent) are skipped with a log line and produce no
   result. Nothing is treated as "passed by default".
 
@@ -235,9 +239,9 @@ backup is the one that gets checked.
 
 `ubverify.py drill` is the "can we actually get the data back" check:
 
-1. **Files and configs:** every file matched by `flat_files` and `configs` is copied to
-   a scratch directory under `/restore-drill`, checksummed against the source (SHA-256),
-   and the copied configs are parsed again.
+1. **Files and configs:** every file matched by `flat_files`, `configs` and
+   `nginx_configs` is copied to a scratch directory under `/restore-drill`, checksummed
+   against the source (SHA-256), and the copied configs are parsed again.
 2. **Postgres:** each dump matched by `dumps.postgres` is restored into a throwaway
    container from `images.postgres` (custom format via `pg_restore`, plain SQL via `psql`)
    then the count of non-system tables across all databases must be > 0. Any SQL error

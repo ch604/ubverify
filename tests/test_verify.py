@@ -1,4 +1,4 @@
-"""Test database dump verification"""
+"""Test backup verification"""
 
 import gzip
 import json
@@ -217,3 +217,69 @@ def test_flag_overrides_environment(backup, tmp_path, monkeypatch):
     path.write_text("{}")
     args = ["--manifest", str(path), "--no-required-from-server", "verify"]
     assert uv.main(args) == 0
+
+
+NGINX_SITE = r"""# don't trip over this
+server {
+    listen 443 ssl;
+    http2 on;
+    location ~ ^/x{2}$ { return 200 "a;b}"; }
+    location /lua { content_by_lua_block { ngx.say("}") -- don't
+    } }
+    include /etc/nginx/snippets/missing.conf;
+    some_third_party_module on;
+}
+"""
+
+
+def nginx_failures(backup, content):
+    path = backup / "sites-available" / "default"
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(content if isinstance(content, bytes) else content.encode())
+    checks = uv.Checks()
+    uv.check_configs(backup, {"nginx_configs": ["sites-available/*"]}, checks, "c")
+    assert [c["name"] for c in checks.items] == ["nginx configs valid"]
+    return details(checks)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        NGINX_SITE,
+        "proxy_set_header Host $host;\n",
+        "events {}\nhttp { include mime.types; }\n",
+        "# only a comment\n",
+        b"# caf\xe9\nserver { listen 80; }\n",
+    ],
+)
+def test_valid_nginx_files_pass(backup, content):
+    assert nginx_failures(backup, content) == ""
+
+
+@pytest.mark.parametrize(
+    "content, error",
+    [
+        (NGINX_SITE[:120], "unexpected end of file"),
+        ("server { listen 80; } }\n", 'unexpected "}" on line 1'),
+        ('server { return 200 "abc; }\n', "unexpected end of file"),
+        ("server { listen 80; }\nadd_header X", "unterminated directive"),
+        ("server { listen 80; }\n" + "\0" * 5000, "NUL"),
+        ("", "empty"),
+    ],
+)
+def test_broken_nginx_files_fail(backup, content, error):
+    assert error in nginx_failures(backup, content)
+
+
+def test_nginx_globs_that_match_nothing_fail(backup):
+    checks = uv.Checks()
+    uv.check_configs(backup, {"nginx_configs": ["nginx/*"]}, checks, "c")
+    assert details(checks) == "no files matched"
+
+
+def test_drill_restores_and_parses_nginx_files(backup, tmp_path):
+    (backup / "nginx.conf").write_text("events {}\n")
+    checks = uv.Checks()
+    uv.run_drill("host", backup, {"nginx_configs": ["nginx.conf"]}, checks)
+    assert not checks.failures()
+    assert "nginx configs valid" in {c["name"] for c in checks.items}
