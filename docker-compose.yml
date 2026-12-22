@@ -22,6 +22,7 @@ services:
     image: ghcr.io/ch604/ubverify:latest
     container_name: ubverify
     restart: always
+    init: true
     depends_on:
       - urbackup
     extra_hosts:
