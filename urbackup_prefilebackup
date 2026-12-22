@@ -21,77 +21,77 @@ BACKUP_LOCATION="/home/db-backups"
 STARTTIME=$(date -u -Iseconds)
 RETENTION=5
 
+container_running() {
+	[[ "$(docker container inspect -f '{{.State.Running}}' "$1" 2> /dev/null)" == "true" ]]
+}
+
+# usage: dump_to FILE COMMAND [ARGS...]
+# write the output of a command to FILE, removing FILE if the command fails
+dump_to() {
+	local filename="$1"
+	shift
+	touch "$filename"
+	chmod 600 "$filename"
+	if ! "$@" > "$filename"; then
+		echo "$1 returned a non-zero exit code, cleaning up $filename"
+		rm -f "${filename:?}"
+		return 1
+	fi
+}
+
 backup_pgsql() {
-	# return if no pgsql containers to back up
-	[[ -z "${PGSQL_CONTAINERS[0]}" ]] && return 0
-	local filename
+	local container args
 	for container in "${PGSQL_CONTAINERS[@]}"; do
-		if [[ "$(docker container inspect -f '{{.State.Running}}' "$container" 2> /dev/null)" != "true" ]]; then
+		if ! container_running "$container"; then
 			echo "$container not running, skipping pgsql backup"
 			continue
 		fi
-		filename="${BACKUP_LOCATION}/${container}.${STARTTIME}.psql"
-		echo "backing up pgsql container $container to $filename"
-		touch "$filename"
-		chmod 600 "$filename"
-		if ! docker exec -i "$container" pg_dumpall "${PGSQL_ARGS[$container]}" > "$filename"; then
-			echo "pg_dumpall returned a non-zero exit code for $container, cleaning up $filename"
-			rm -f "${filename?}"
-		fi
-		rotate_backup "$filename"
+		echo "backing up pgsql container $container"
+		read -ra args <<< "${PGSQL_ARGS[$container]}"
+		dump_to "${BACKUP_LOCATION}/${container}.${STARTTIME}.psql" \
+			docker exec -i "$container" pg_dumpall "${args[@]}" \
+			&& rotate_backup "$container" psql
 	done
 }
 
 backup_maria() {
-        # return if no mariadb containers to back up
-        [[ -z "${MARIADB_CONTAINERS[0]}" ]] && return 0
-        local filename
-        for container in "${MARIADB_CONTAINERS[@]}"; do
-                if [[ "$(docker container inspect -f '{{.State.Running}}' "$container" 2> /dev/null)" != "true" ]]; then
-                        echo "$container not running, skipping mariadb backup"
-                        continue
-                fi
-                filename="${BACKUP_LOCATION}/${container}.${STARTTIME}.sql"
-                echo "backing up mariadb container $container to $filename"
-                touch "$filename"
-                chmod 600 "$filename"
-                if ! docker exec -i "$container" mariadb-dump --all-databases "${MARIADB_ARGS[$container]}" > "$filename"; then
-                        echo "mariadbdump returned a non-zero exit code for $container, cleaning up $filename"
-			rm -f "${filename?}"
-                fi
-                rotate_backup "$filename"
-        done
-}
-
-backup_sqlite() {
-	# return if no sqlite files to back up
-	[[ -z "${SQLITE_PATHS[0]}" ]] && return 0
-	local filename nicepath
-	for path in "${SQLITE_PATHS[@]}"; do
-		nicepath=$(sed -e 's/\./_/g' -e 's/\//_/g' <<< "$path")
-		filename="${BACKUP_LOCATION}/${nicepath}.${STARTTIME}.sqlite"
-		echo "backing up sqlite file $path to $filename"
-		touch "$filename"
-		chmod 600 "$filename"
-		if ! sqlite3 "$path" .dump > "$filename"; then
-			echo "sqlite3 returned a non-zero exit code for $path, cleaning up $filename"
-			rm -f "${filename?}"
+	local container args
+	for container in "${MARIADB_CONTAINERS[@]}"; do
+		if ! container_running "$container"; then
+			echo "$container not running, skipping mariadb backup"
+			continue
 		fi
-		rotate_backup "$filename"
+		echo "backing up mariadb container $container"
+		read -ra args <<< "${MARIADB_ARGS[$container]}"
+		dump_to "${BACKUP_LOCATION}/${container}.${STARTTIME}.sql" \
+			docker exec -i "$container" mariadb-dump --all-databases "${args[@]}" \
+			&& rotate_backup "$container" sql
 	done
 }
 
+backup_sqlite() {
+	local path nicepath
+	for path in "${SQLITE_PATHS[@]}"; do
+		nicepath="${path//[.\/]/_}"
+		echo "backing up sqlite file $path"
+		dump_to "${BACKUP_LOCATION}/${nicepath}.${STARTTIME}.sqlite" \
+			sqlite3 "$path" .dump \
+			&& rotate_backup "$nicepath" sqlite
+	done
+}
+
+# usage: rotate_backup NAME EXTENSION
+# keep the newest $RETENTION dumps of exactly this name and type
 rotate_backup() {
-	# error if no arg passed
-	[[ -z "$1" ]] && return 1
-	local backups
-	mapfile -t backups < <(find "$BACKUP_LOCATION" -type f -wholename "${filename%%\.*}*" -printf '%p\t%C@\n' | sort -r -k2 | awk '{print $1}')
-	if [ "${#backups[@]}" -gt "$RETENTION" ]; then
-		for i in "${backups[@]:${RETENTION}}"; do
-			echo "rotating backup $i"
-			[ -f "$i" ] && rm -f "${i?}"
-		done
-	fi
+	local backups old
+	# the names contain UTC ISO timestamps, so the glob sorts oldest first
+	backups=("${BACKUP_LOCATION:?}/${1:?}".[0-9][0-9][0-9][0-9]-[0-9][0-9]-*."${2:?}")
+	while [ "${#backups[@]}" -gt "$RETENTION" ]; do
+		old="${backups[0]}"
+		echo "rotating backup $old"
+		rm -f "${old:?}"
+		backups=("${backups[@]:1}")
+	done
 }
 
 echo "Starting prefilebackup script"
