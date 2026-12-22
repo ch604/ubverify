@@ -17,14 +17,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - uses: DavidAnson/markdownlint-cli2-action@v25
       - uses: actions/setup-python@v6
         with:
           python-version: "3.14"
       - name: Install pinned ruff
         run: pip install "ruff==${RUFF_VERSION}"
-      - name: Lint
+      - name: Python lint
         run: ruff check --output-format=github .
-      - name: Format
+      - name: Python format
         run: ruff format --check .
 
   container-build:

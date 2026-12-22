@@ -1,0 +1,9 @@
+---
+config:
+  MD013:
+    line_length: 88
+    tables: false
+  MD055:
+    style: "leading_and_trailing"
+globs:
+  - "**/*.md"
