@@ -22,22 +22,33 @@ services:
     image: ghcr.io/ch604/ubverify:latest
     container_name: ubverify
     restart: always
-    env_file:
-      - /opt/ubverify/ubverify.env
+    depends_on:
+      - urbackup
     environment:
-      # Either one manifest file, or a directory of per-host JSON files
-      # Switch this to /opt/ubverify/hosts to use the hosts/ directory layout
-      - MANIFEST=/opt/ubverify/manifest.json
+      - NTFY_URL=https://ntfy.sh
+      - NTFY_TOPIC=urbackup
+      - NTFY_TOKEN=tk_changeme
+      - URBACKUP_API=http://urbackup:55414/x
+      - URBACKUP_USER=admin
+      - URBACKUP_PASS=changeme
+      - POLL_SECONDS=300
+      - STALE_DAYS=3
+      - MIN_AGE_MIN=10
+      - DRILL_ENABLE=1
+      - DRILL_MAX_AGE_DAYS=35
+      # Uncomment to use the hosts/ directory layout, and be sure to mount
+      # a per-host manifest directory volume below.
+      #- MANIFEST=/opt/ubverify/hosts
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - /path/to/your/backup/folder:/backups:ro
       - ubverify-state:/state
       - /opt/ubverify/reports:/reports
-      - /path/to/lots/of/free/space:/drill
-      # Per-host manifest directory (use with MANIFEST=/opt/ubverify/hosts)
-      #- ./hosts:/opt/ubverify/hosts:ro
-      # Single manifest file (use with MANIFEST=/opt/ubverify/manifest.json)
+      - /path/to/lots/of/free/space:/restore-drill
       - /opt/ubverify/manifest.json:/opt/ubverify/manifest.json:bind,ro
+      # Per-host manifest directory (use with MANIFEST=/opt/ubverify/hosts
+      # and comment out the manifest.json line above)
+      #- /opt/ubverify/hosts:/opt/ubverify/hosts:ro
 
 volumes:
   ubverify-state:
