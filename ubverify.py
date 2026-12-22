@@ -24,6 +24,7 @@ import time
 import tomllib
 import uuid
 import xml.etree.ElementTree as ET
+from contextlib import contextmanager
 
 import yaml
 
@@ -36,6 +37,7 @@ from ubcommon import (
     SCAN_LIMIT,
     Checks,
     ManifestError,
+    backup_time,
     cfg_patterns,
     discover_clients,
     derive_required,
@@ -62,6 +64,29 @@ from ubcommon import (
 
 # Limit between a backup and its newest dump when dump_max_age_days is unset.
 DEFAULT_DUMP_MAX_AGE_DAYS = 2
+
+# Expected when restoring into a fresh cluster: the superuser already exists, a
+# single-database dump lacks its roles, and --clean drops things not there yet.
+PG_BENIGN_ERROR_RE = re.compile(
+    r'role "[^"]*" (already exists|does not exist)'
+    r'|database "[^"]*" (already exists|does not exist)'
+    r"|current user cannot be dropped"
+)
+
+
+class DrillError(Exception):
+    """A restore step failed; the message goes into the report."""
+
+
+def run_cmd(cmd, stdin=None):
+    """Run a command, reporting a missing executable as exit status 127."""
+    try:
+        return subprocess.run(
+            cmd, stdin=stdin, capture_output=True, text=True, errors="replace"
+        )
+    except FileNotFoundError:
+        return subprocess.CompletedProcess(cmd, 127, "", f"{cmd[0]} CLI not found")
+
 
 # ========================================================== content checks
 
@@ -338,25 +363,34 @@ def apply_server_required(cfg, client, backup, srv):
 # ========================================================= restore drill
 
 
-def docker(*args):
-    return subprocess.run(["docker", *args], capture_output=True, text=True)
+def docker(*args, stdin=None):
+    return run_cmd(["docker", *args], stdin=stdin)
 
 
 def wait_cmd(cmd, timeout=120):
     end = time.time() + timeout
     while time.time() < end:
-        if subprocess.run(cmd, capture_output=True).returncode == 0:
+        if run_cmd(cmd).returncode == 0:
             return True
         time.sleep(2)
     return False
 
 
-def start_container(img, cname, containers):
-    r = docker("run", "-d", "--rm", "--name", cname, img)
-    if r.returncode != 0:
-        return None, r.stderr.strip()[:300] or "docker run failed"
-    containers.append(cname)
-    return cname, None
+@contextmanager
+def drill_container(kind, image, env, ready_cmd):
+    """Run a throwaway, network-isolated database container and yield its name."""
+    cname = f"ubverify-drill-{kind}-{uuid.uuid4().hex[:10]}"
+    try:
+        r = docker(
+            "run", "-d", "--rm", "--network=none", "--name", cname, "-e", env, image
+        )
+        if r.returncode != 0:
+            raise DrillError(r.stderr.strip()[:300] or "docker run failed")
+        if not wait_cmd(["docker", "exec", cname, *ready_cmd]):
+            raise DrillError(f"{image} did not become ready in 120 s")
+        yield cname
+    finally:
+        docker("rm", "-f", "-v", cname)
 
 
 def drill_flat(root, cfg, checks, group, work):
@@ -381,237 +415,129 @@ def drill_flat(root, cfg, checks, group, work):
         f"{copied} file(s) copied"
         + (f"; checksum mismatch: {mismatched[:5]}" if mismatched else ""),
     )
+    if cfg_patterns(cfg, "configs"):
+        check_configs(dst_root, cfg_patterns(cfg, "configs"), checks, group)
 
 
-def drill_postgres(src, cfg, checks, group, work, cname, containers):
-    img = (cfg.get("images") or {}).get("postgres") or "postgres:17"
-    ready, err = start_container(img, cname, containers)
-    if not ready:
-        checks.add(group, f"postgres restore {src.name}", False, err)
-        return
-    if not wait_cmd(["docker", "exec", cname, "pg_isready", "-U", "postgres"]):
-        checks.add(
-            group,
-            f"postgres restore {src.name}",
-            False,
-            "postgres did not become ready in 120 s",
-        )
-        return
-    mat = materialize(src, work)
-    if read_head(mat, 5) == b"PGDMP":  # custom format
-        rc = docker(
-            "exec",
-            cname,
-            "psql",
-            "-U",
-            "postgres",
+def query_count(*cmd):
+    r = docker("exec", *cmd)
+    if r.returncode != 0:
+        raise DrillError(f"count query failed: {r.stderr.strip()[:300]}")
+    return int(r.stdout.strip() or 0)
+
+
+def pg_restore_errors(stderr):
+    """ERROR lines from a psql restore that mean data or schema was lost."""
+    return [
+        ln
+        for ln in stderr.splitlines()
+        if "ERROR:" in ln and not PG_BENIGN_ERROR_RE.search(ln)
+    ]
+
+
+def count_pg_tables(cname):
+    """Non-system tables across all databases; pg_dumpall restores into many."""
+    psql = (cname, "psql", "-U", "postgres", "-tA")
+    r = docker(
+        "exec", *psql, "-c", "SELECT datname FROM pg_database WHERE NOT datistemplate"
+    )
+    if r.returncode != 0:
+        raise DrillError(f"listing databases failed: {r.stderr.strip()[:300]}")
+    return sum(
+        query_count(
+            *psql,
+            "-d",
+            db,
             "-c",
-            "CREATE DATABASE ubverify_drill;",
+            "SELECT count(*) FROM pg_tables WHERE schemaname NOT IN "
+            "('pg_catalog','information_schema')",
         )
-        if rc.returncode != 0:
-            checks.add(
-                group, f"postgres restore {src.name}", False, rc.stderr.strip()[:300]
-            )
-            return
-        with open(mat, "rb") as fh:
-            rc = subprocess.run(
-                [
-                    "docker",
-                    "exec",
-                    "-i",
-                    cname,
-                    "pg_restore",
-                    "-U",
-                    "postgres",
-                    "-d",
-                    "ubverify_drill",
-                ],
-                stdin=fh,
-                capture_output=True,
-                text=True,
-            )
-        if rc.returncode != 0 and "error" in rc.stderr.lower():
-            checks.add(
-                group, f"postgres restore {src.name}", False, rc.stderr.strip()[:300]
-            )
-            return
-    else:  # plain SQL
-        with open(mat, "rb") as fh:
-            rc = subprocess.run(
-                [
-                    "docker",
-                    "exec",
-                    "-i",
-                    cname,
-                    "psql",
-                    "-U",
-                    "postgres",
-                    "-v",
-                    "ON_ERROR_STOP=0",
-                ],
-                stdin=fh,
-                capture_output=True,
-                text=True,
-            )
-        if rc.returncode != 0 and "could not" in rc.stderr.lower():
-            checks.add(
-                group, f"postgres restore {src.name}", False, rc.stderr.strip()[:300]
-            )
-            return
-    q = docker(
-        "exec",
-        cname,
-        "psql",
-        "-U",
-        "postgres",
-        "-tAc",
-        "SELECT count(*) FROM pg_tables WHERE schemaname NOT IN "
-        "('pg_catalog','information_schema')",
-    )
-    n = int(q.stdout.strip() or 0) if q.returncode == 0 else 0
-    checks.add(
-        group,
-        f"postgres restore {src.name}",
-        n > 0,
-        f"{n} table(s) after restore into {img}",
+        for db in r.stdout.splitlines()
     )
 
 
-def drill_mariadb(src, cfg, checks, group, work, cname, containers):
-    img = (cfg.get("images") or {}).get("mariadb") or "mariadb:11"
-    ready, err = start_container(img, cname, containers)
-    if not ready:
-        checks.add(group, f"mariadb restore {src.name}", False, err)
-        return
-    if not wait_cmd(
-        ["docker", "exec", cname, "healthcheck.sh", "--connect", "--innodb_initialized"]
-    ):
-        checks.add(
-            group,
-            f"mariadb restore {src.name}",
-            False,
-            "mariadb did not become ready in 120 s",
-        )
-        return
+def drill_postgres(src, cfg, work):
+    img = (cfg.get("images") or {}).get("postgres") or "postgres:17"
     mat = materialize(src, work)
-    with open(mat, "rb") as fh:
-        rc = subprocess.run(
-            ["docker", "exec", "-i", cname, "mariadb"],
-            stdin=fh,
-            capture_output=True,
-            text=True,
+    # The image's init phase runs a socket-only server, so wait for TCP.
+    ready = ["pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+    with drill_container("pg", img, "POSTGRES_HOST_AUTH_METHOD=trust", ready) as cname:
+        if read_head(mat, 5) == b"PGDMP":  # custom format
+            r = docker("exec", cname, "createdb", "-U", "postgres", "ubverify_drill")
+            if r.returncode != 0:
+                raise DrillError(r.stderr.strip()[:300])
+            restore = "pg_restore --no-owner --no-privileges -U postgres"
+            restore += " -d ubverify_drill"
+        else:  # plain SQL
+            restore = "psql -q -U postgres -v ON_ERROR_STOP=0"
+        with open(mat, "rb") as fh:
+            r = docker("exec", "-i", cname, *restore.split(), stdin=fh)
+        errors = pg_restore_errors(r.stderr)
+        if r.returncode != 0 or errors:
+            detail = "\n".join(errors[:5]) or r.stderr.strip()
+            raise DrillError(detail[:300] or f"restore exited {r.returncode}")
+        n = count_pg_tables(cname)
+    return n > 0, f"{n} table(s) after restore into {img}"
+
+
+def drill_mariadb(src, cfg, work):
+    img = (cfg.get("images") or {}).get("mariadb") or "mariadb:11"
+    mat = materialize(src, work)
+    ready = ["healthcheck.sh", "--connect", "--innodb_initialized"]
+    with drill_container(
+        "my", img, "MARIADB_ALLOW_EMPTY_ROOT_PASSWORD=1", ready
+    ) as cname:
+        with open(mat, "rb") as fh:
+            r = docker("exec", "-i", cname, "mariadb", stdin=fh)
+        if r.returncode != 0:
+            raise DrillError(r.stderr.strip()[:300] or f"import exited {r.returncode}")
+        n = query_count(
+            cname,
+            "mariadb",
+            "-NBe",
+            "SELECT COUNT(*) FROM information_schema.TABLES "
+            "WHERE TABLE_SCHEMA NOT IN ('information_schema','mysql',"
+            "'performance_schema','sys')",
         )
-        if rc.returncode != 0:
-            checks.add(
-                group, f"mariadb restore {src.name}", False, rc.stderr.strip()[:300]
-            )
-            return
-    q = docker(
-        "exec",
-        cname,
-        "mariadb",
-        "-NBe",
-        "SELECT COUNT(*) FROM information_schema.TABLES "
-        "WHERE TABLE_SCHEMA NOT IN ('information_schema','mysql',"
-        "'performance_schema','sys')",
-    )
-    n = int(q.stdout.strip() or 0) if q.returncode == 0 else 0
-    checks.add(
-        group,
-        f"mariadb restore {src.name}",
-        n > 0,
-        f"{n} table(s) after restore into {img}",
-    )
+    return n > 0, f"{n} table(s) after restore into {img}"
 
 
-def drill_sqlite(src, checks, group, work):
+def drill_sqlite(src, _cfg, work):
     mat = materialize(src, work)
     if read_head(mat, 16).startswith(b"SQLite format 3"):
-        target = mat
-    else:  # .dump text -> rebuild
-        target = work / (mat.stem + ".rebuilt.db")
-        text = mat.read_text(errors="replace")
-        try:
-            con = sqlite3.connect(target)
-            try:
-                con.executescript(text)
-            finally:
-                con.close()
-        except Exception as e:
-            checks.add(
-                group,
-                f"sqlite restore {src.name}",
-                False,
-                f"rebuild from .dump failed: {type(e).__name__}: {e}",
-            )
-            return
+        return inspect_sqlite(mat)
+    target = work / (mat.name + ".rebuilt.db")  # .dump text -> rebuild
+    con = sqlite3.connect(target)
     try:
-        con = sqlite3.connect(f"file:{target}?mode=ro", uri=True)
-        try:
-            ic = con.execute("PRAGMA integrity_check").fetchone()[0]
-            n = con.execute(
-                "SELECT count(*) FROM sqlite_master WHERE type='table'"
-            ).fetchone()[0]
-        finally:
-            con.close()
-    except Exception as e:
-        checks.add(
-            group, f"sqlite restore {src.name}", False, f"{type(e).__name__}: {e}"
-        )
-        return
-    checks.add(
-        group,
-        f"sqlite restore {src.name}",
-        ic == "ok" and n > 0,
-        f"integrity={ic}, tables={n}",
-    )
+        con.executescript(mat.read_text(errors="replace"))
+    finally:
+        con.close()
+    return inspect_sqlite(target)
+
+
+DUMP_DRILLS = {
+    "postgres": drill_postgres,
+    "mariadb": drill_mariadb,
+    "sqlite": drill_sqlite,
+}
 
 
 def run_drill(client, backup, cfg, checks, keep_workdir=False):
-    ts = backup.name
-    work = DRILL_DIR / f"{client}-{ts}"
+    work = DRILL_DIR / f"{client}-{backup.name}"
     work.mkdir(parents=True, exist_ok=True)
-    containers = []
     try:
         checks.add("drill", "workdir", True, str(work))
         drill_flat(backup, cfg, checks, "drill", work)
-
-        pg = expand(backup, dump_patterns(cfg, "postgres"))
-        if pg:
-            pg, _ = latest_per_prefix(pg, "drill", "postgres")
-            for f in pg:
-                drill_postgres(
-                    f,
-                    cfg,
-                    checks,
-                    "drill",
-                    work,
-                    f"ubverify-drill-pg-{uuid.uuid4().hex[:10]}",
-                    containers,
-                )
-
-        my = expand(backup, dump_patterns(cfg, "mariadb"))
-        if my:
-            my, _ = latest_per_prefix(my, "drill", "mariadb")
-            for f in my:
-                drill_mariadb(
-                    f,
-                    cfg,
-                    checks,
-                    "drill",
-                    work,
-                    f"ubverify-drill-my-{uuid.uuid4().hex[:10]}",
-                    containers,
-                )
-
-        sq = expand(backup, dump_patterns(cfg, "sqlite"))
-        if sq:
-            sq, _ = latest_per_prefix(sq, "drill", "sqlite")
-            for f in sq:
-                drill_sqlite(f, checks, "drill", work)
+        for kind, drill in DUMP_DRILLS.items():
+            for f in select_dumps(backup, cfg, kind, checks, "drill"):
+                try:
+                    ok, detail = drill(f, cfg, work)
+                except DrillError as e:
+                    ok, detail = False, str(e)
+                except Exception as e:
+                    ok, detail = False, f"{type(e).__name__}: {e}"
+                checks.add("drill", f"{kind} restore {f.name}", ok, detail)
     finally:
-        for c in containers:
-            docker("rm", "-f", c)
         if keep_workdir:
             log(f"keeping workdir {work}")
         else:
@@ -630,13 +556,14 @@ def clients_from_args(args):
     return cl
 
 
-def cmd_verify(args):
+def run_clients(args, mode, title, min_age, action):
+    """Run action(client, backup, cfg, checks) per client; report and notify."""
     manifest = load_manifest(args.manifest)
-    srv = open_server() if args.required_from_server else None
-    failures = 0
+    suite = "ubverify" if mode == "verify" else f"ubverify.{mode}"
+    failed = 0
     for client in clients_from_args(args):
         cfg = host_cfg(manifest, client)
-        backup = pick_backup(client, args.pick, args.min_age)
+        backup = pick_backup(client, args.pick, min_age)
         checks = Checks()
         if backup is None:
             checks.add(
@@ -644,68 +571,52 @@ def cmd_verify(args):
             )
         else:
             checks.add("structure", "backup selected", True, str(backup))
-            if args.required_from_server:
-                apply_server_required(cfg, client, backup, srv)
-            verify_backup(backup, cfg, checks)
-        jp = REPORT_DIR / f"verify-{client}.xml"
-        checks.junit(jp, suite=f"ubverify.{client}")
-        if checks.failures():
-            failures += 1
+            try:
+                action(client, backup, cfg, checks)
+            except Exception as e:  # one bad client must not stop the others
+                checks.add(
+                    "structure", f"{mode} completed", False, f"{type(e).__name__}: {e}"
+                )
+        checks.junit(REPORT_DIR / f"{mode}-{client}.xml", suite=f"{suite}.{client}")
+        failures = checks.failures()
+        if failures:
+            failed += 1
+            details = "\n".join(
+                f"{c['group']}/{c['name']}: {c['detail']}" for c in failures
+            )
             ntfy(
-                f"Backup verification FAILED: {client}",
-                f"Backup: {backup}\n"
-                + "\n".join(
-                    f"{c['group']}/{c['name']}: {c['detail']}"
-                    for c in checks.failures()
-                ),
+                f"{title} FAILED: {client}",
+                f"Backup: {backup}\n{details}",
                 priority="high",
                 tags="rotating_light",
             )
         else:
             ntfy(
-                f"Backup verified: {client}",
+                f"{title} OK: {client}",
                 f"Backup: {backup}\n{len(checks.items)} checks passed",
                 priority="low",
                 tags="white_check_mark",
             )
-    log(f"done: {failures} client(s) with failures")
-    return 1 if failures else 0
+    log(f"done: {failed} client(s) with {mode} failures")
+    return 1 if failed else 0
+
+
+def cmd_verify(args):
+    srv = open_server() if args.required_from_server else None
+
+    def verify(client, backup, cfg, checks):
+        if args.required_from_server:
+            apply_server_required(cfg, client, backup, srv)
+        verify_backup(backup, cfg, checks)
+
+    return run_clients(args, "verify", "Backup verification", args.min_age, verify)
 
 
 def cmd_drill(args):
-    manifest = load_manifest(args.manifest)
-    failures = 0
-    for client in clients_from_args(args):
-        cfg = host_cfg(manifest, client)
-        backup = pick_backup(client, args.pick)
-        checks = Checks()
-        if backup is None:
-            checks.add(
-                "drill", "backup present", False, f"no backup found for {client}"
-            )
-        else:
-            checks.add("drill", "backup selected", True, str(backup))
-            run_drill(client, backup, cfg, checks, args.keep_workdir)
-        jp = REPORT_DIR / f"drill-{client}.xml"
-        checks.junit(jp, suite=f"ubverify.drill.{client}")
-        if checks.failures():
-            failures += 1
-            ntfy(
-                f"Restore drill FAILED: {client}",
-                f"Backup: {backup}\n"
-                + "\n".join(f"{c['name']}: {c['detail']}" for c in checks.failures()),
-                priority="high",
-                tags="rotating_light",
-            )
-        else:
-            ntfy(
-                f"Restore drill OK: {client}",
-                f"Backup: {backup}\n{len(checks.items)} steps passed",
-                priority="low",
-                tags="white_check_mark",
-            )
-    log(f"done: {failures} client(s) with drill failures")
-    return 1 if failures else 0
+    def drill(client, backup, cfg, checks):
+        run_drill(client, backup, cfg, checks, args.keep_workdir)
+
+    return run_clients(args, "drill", "Restore drill", args.min_age, drill)
 
 
 def cmd_print_config(args):

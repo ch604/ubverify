@@ -169,7 +169,6 @@ All notifications go to one ntfy topic (`NTFY_URL/TOPIC`, default `https://ntfy.
 - any `ubverify.py verify` failure for the affected host;
 - a restore drill failure;
 - a client with no new backup for longer than `STALE_DAYS`;
-- the drill being older than `DRILL_MAX_AGE_DAYS` (reminder / failure);
 - the poller being unable to reach the UrBackup API for 6 hours.
 
 Notification failures are logged and never stop the daemon.
@@ -221,7 +220,9 @@ Notes:
 
 `--pick latest|oldest` selects which backup to inspect. `--min-age MIN` (default 10) skips
 a backup whose directory was modified within the last `MIN` minutes so a still-running
-backup is not verified mid-write; if none is old enough, the latest is used anyway.
+backup is not verified mid-write; if none is old enough, the latest is used anyway. The
+daemon passes `--min-age 0` once UrBackup reports a file backup as complete, so the new
+backup is the one that gets checked.
 
 ## Restore drill
 
@@ -241,8 +242,9 @@ backup is not verified mid-write; if none is old enough, the latest is used anyw
    files are loaded into a scratch DB with `executescript`, then integrity-checked and
    queried.
 
-As with verification, the drill restores only the newest dump per database. Every container
-is removed in a `finally` block, and the scratch work directory is deleted unless
+As with verification, the drill restores only the newest dump per database. The containers
+run without a network, since they accept passwordless logins. Every container is removed
+in a `finally` block, and the scratch work directory is deleted unless
 `--keep-workdir` is given. Failures are reported per file and never abort the rest of the
 drill, so one ntfy shows every problem.
 
@@ -277,7 +279,8 @@ docker exec -ti ubverify \
 - One JUnit XML report per client is always written to `REPORT_DIR`
   (`verify-<client>.xml`, `drill-<client>.xml`), with one test case per check, grouped
   as `ubverify.<client>.<group>`. This is what a CI job can consume.
-- `verify` sends its own ntfy (low on success, high on failure). To suppress
+- `verify` and `drill` send their own ntfy (low on success, high on failure) when run by
+  hand; the daemon silences them and sends its own. To suppress
   notifications for CI runs, leave `NTFY_TOPIC` unset for that invocation.
 - `print-config` prints the resolved, merged manifest for each client (including the
   derived `required` list when `--required-from-server` is given) and validates it. It

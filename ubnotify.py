@@ -3,12 +3,12 @@
 
 Polls the UrBackup API on POLL_SECONDS:
   * when a client's last file/image backup timestamp advances, runs
-    `ubverify.py verify --client <name>` and publishes a low-priority ntfy
+    `ubverify.py --client <name> verify` and publishes a low-priority ntfy
     with free disk space and per-client backup counts;
   * publishes a high-priority ntfy when UrBackup reports a failed backup,
     when verification fails, when a client is stale beyond STALE_DAYS, or
     when the API has been unreachable for over 6 hours;
-  * runs `ubverify.py drill --client <name>` for all clients in a background
+  * runs `ubverify.py --client <name> drill` for all clients in a background
     thread when DRILL_ENABLE=1 and the last drill is older than
     DRILL_MAX_AGE_DAYS (a failed drill retries daily).
 
@@ -17,6 +17,7 @@ First run seeds tracking state and does not notify, so restarts are quiet.
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -33,6 +34,14 @@ DRILL_RETRY_HOURS = int(os.environ.get("DRILL_RETRY_HOURS", "24"))
 FREE_SPACE_PATH = os.environ.get("FREE_SPACE_PATH", str(ub.BACKUP_ROOT))
 STATE_FILE = ub.STATE_DIR / "notifier.json"
 UBVERIFY = ub.BASE_DIR / "ubverify.py"
+
+# Failed checks as logged by ubcommon.Checks: "[time] FAIL [group] name: detail"
+FAIL_LINE_RE = re.compile(r"^\[[^\]]+\] FAIL (.*)")
+
+# The poll loop and the drill thread both write the state file. The drill keys
+# belong to the drill thread; the poll loop owns everything else.
+DRILL_KEYS = ("last_drill", "last_drill_attempt", "last_drill_failed")
+_state_lock = threading.Lock()
 
 
 def log(msg):
@@ -51,6 +60,20 @@ def save_state(st):
     tmp = STATE_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps(st, indent=2, sort_keys=True))
     os.replace(tmp, STATE_FILE)
+
+
+def save_poll_state(state):
+    """Save the poll loop's state, keeping the drill keys that are on disk."""
+    with _state_lock:
+        saved = load_state()
+        merged = {k: v for k, v in state.items() if k not in DRILL_KEYS}
+        merged.update({k: saved[k] for k in DRILL_KEYS if k in saved})
+        save_state(merged)
+
+
+def update_drill_state(**values):
+    with _state_lock:
+        save_state({**load_state(), **values})
 
 
 def disk_free():
@@ -76,10 +99,13 @@ def usage_by_name(srv):
             log(f"{meth} failed: {type(e).__name__}: {e}")
             continue
         out = {}
-        for e in entries:
-            name = e.get("name") if isinstance(e, dict) else getattr(e, "name", None)
+        for entry in entries:
+            if isinstance(entry, dict):
+                name = entry.get("name")
+            else:
+                name = getattr(entry, "name", None)
             if name:
-                out[name] = e
+                out[name] = entry
         return out
     return {}
 
@@ -104,114 +130,125 @@ def usage_summary(entry):
     return ", ".join(parts) if parts else "usage: fields unknown"
 
 
-def run_ubverify(client, mode):
+def run_ubverify(client, mode, *flags):
+    """Run ubverify.py for one client; return (ok, failure details)."""
     r = subprocess.run(
-        [sys.executable, UBVERIFY, "--client", client, mode],
+        [sys.executable, str(UBVERIFY), "--client", client, *flags, mode],
         capture_output=True,
         text=True,
+        # this daemon sends the notification; keep the child from sending its own
+        env={**os.environ, "NTFY_TOPIC": ""},
     )
     if r.returncode == 0:
         return True, "ok"
-    tail = (r.stdout + r.stderr).strip().splitlines()[-8:]
-    return False, "\n".join(tail) or f"exit {r.returncode}"
+    lines = (r.stdout + r.stderr).strip().splitlines()
+    failed = [m.group(1) for ln in lines if (m := FAIL_LINE_RE.match(ln))]
+    return False, "\n".join(failed[:8] or lines[-8:]) or f"exit {r.returncode}"
 
 
 def images_enabled(srv, client):
     """False when UrBackup's 'Do not do image backups' (no_images) is truthy.
     None when the setting cannot be read"""
-    try:
-        s = ub.get_client_setting(srv, client, "no_images")
-        if isinstance(s, bool):
-            return not s
-        return str(s).strip().lower() not in ("1", "true", "yes", "on")
-    except Exception:
+    s = ub.get_client_setting(srv, client, "no_images")
+    if s is None:
         return None
+    return str(s).strip().lower() not in ("1", "true", "yes", "on")
+
+
+def backup_events(client, prev, image_state, usage):
+    """Notifications for a client whose backup timestamps changed."""
+    name = client["name"]
+    file_changed = client.get("lastbackup") != prev.get("lastbackup")
+    image_time = client.get("lastbackup_image")
+    if not file_changed and image_time == prev.get("lastbackup_image"):
+        return []
+    if client.get("file_ok") is False:
+        return [("high", f"Backup failed: {name}", "UrBackup reports file_ok=false")]
+
+    events = []
+    image_attempted = isinstance(image_time, (int, float)) and image_time > 0
+    if image_state is not False and image_attempted and client.get("image_ok") is False:
+        events.append(
+            (
+                "high",
+                f"Image backup failed: {name}",
+                "UrBackup reports image_ok=false",
+            )
+        )
+        if not file_changed:
+            return events
+
+    # A file backup that UrBackup reports as complete needs no settling time;
+    # waiting for it would verify the previous backup instead.
+    flags = ("--min-age", "0") if file_changed else ()
+    ok, detail = run_ubverify(name, "verify", *flags)
+    if ok:
+        body = f"{disk_free()}\n{usage_summary(usage.get(name))}\nverify: ok"
+        events.append(("low", f"Backup complete: {name}", body))
+    else:
+        body = f"{disk_free()}\n{detail}"
+        events.append(("high", f"Backup verification FAILED: {name}", body))
+    return events
+
+
+def stale_events(client, image_state, state):
+    """One notification when a client goes stale; resets once it recovers."""
+    name = client["name"]
+    times = [client.get("lastbackup")]
+    if image_state:
+        times.append(client.get("lastbackup_image"))
+    last = max((t for t in times if isinstance(t, (int, float))), default=0)
+    key = f"stale_{name}"
+    if not last or time.time() - last <= STALE_DAYS * 86400:
+        state.pop(key, None)
+        return []
+    if state.get(key):
+        return []
+    state[key] = True
+    days = int((time.time() - last) / 86400)
+    return [
+        (
+            "high",
+            f"Client stale: {name}",
+            f"last backup {days} d ago (limit {STALE_DAYS})",
+        )
+    ]
+
+
+def send_events(events):
+    for priority, title, body in events:
+        tags = "rotating_light" if priority == "high" else "white_check_mark"
+        ub.ntfy(title, body, priority=priority, tags=tags)
+        log(f"ntfy [{priority}] {title}")
 
 
 def poll_once(srv, state):
-    status = srv.get_status() if srv else None
+    """Check every client once, updating state. False when there is no status."""
+    status = srv.get_status()
     if status is None:
-        return False  # caller handles API-missing alerting
-    usage = usage_by_name(srv)
+        log("urbackup API returned no status")
+        return False
+    first_run = "clients" not in state
     known = state.setdefault("clients", {})
+    usage = usage_by_name(srv)
     events = []
 
-    for c in status:
-        name = c.get("name")
+    for client in status:
+        name = client.get("name")
         if not name or name in ub.IGNORE_CLIENT_DIRS:
             continue
-        prev = known.get(name, {})
-        last_backup, last_backup_image = c.get("lastbackup"), c.get(
-            "lastbackup_image")
-        image_state = images_enabled(srv, name)
-        image_attempted = (last_backup_image or 0) > 0
-        changed = last_backup != prev.get(
-            "lastbackup") or last_backup_image != prev.get("lastbackup_image")
-
-        if changed:
-            if c.get("file_ok") is False:
-                events.append(("high", f"Backup failed: {name}",
-                               "UrBackup reports file_ok=false"))
-            elif image_state is True or (image_state is None
-                                         and image_attempted
-                                         and c.get("image_ok") is False):
-                events.append((
-                    "high",
-                    f"Image backup failed: {name}",
-                    "UrBackup reports image_ok=false",
-                ))
-            else:
-                ok, detail = run_ubverify(name, "verify")
-                if ok:
-                    events.append((
-                        "low",
-                        f"Backup complete: {name}",
-                        f"{disk_free()}\n{usage_summary(usage.get(name))}\n"
-                        f"verify: ok",
-                    ))
-                else:
-                    events.append((
-                        "high",
-                        f"Backup verification FAILED: {name}",
-                        f"{disk_free()}\n{detail}",
-                    ))
-
-        # staleness
-        if not image_state:
-            # image backups disabled, our staleness depends only on last file backup
-            last = last_backup
-        else:
-            last = max([
-                x for x in (last_backup, last_backup_image)
-                if isinstance(x, (int, float))
-            ],
-                       default=0)
-        if last and time.time() - last > STALE_DAYS * 86400:
-            if not state.get(f"stale_{name}"):
-                state[f"stale_{name}"] = True
-                events.append((
-                    "high",
-                    f"Client stale: {name}",
-                    f"last backup "
-                    f"{int((time.time() - last) / 86400)} d ago "
-                    f"(limit {STALE_DAYS})",
-                ))
-        else:
-            state.pop(f"stale_{name}", None)
-
+        if not first_run:
+            image_state = images_enabled(srv, name)
+            events += backup_events(client, known.get(name, {}), image_state, usage)
+            events += stale_events(client, image_state, state)
         known[name] = {
-            "lastbackup": last_backup,
-            "lastbackup_image": last_backup_image
+            "lastbackup": client.get("lastbackup"),
+            "lastbackup_image": client.get("lastbackup_image"),
         }
 
-    for pr, title, body in events:
-        ub.ntfy(
-            title,
-            body,
-            priority=pr,
-            tags="rotating_light" if pr == "high" else "white_check_mark",
-        )
-        log(f"ntfy [{pr}] {title}")
+    if first_run:
+        log(f"first run: tracking {len(known)} client(s), no notifications sent")
+    send_events(events)
     return True
 
 
@@ -240,19 +277,16 @@ def run_monthly_drill():
             return
         _drill_running = True
     try:
-        state = load_state()
-        state["last_drill_attempt"] = time.time()
-        save_state(state)
+        update_drill_state(last_drill_attempt=time.time())
         failures = []
         clients = ub.discover_clients()
         for client in clients:
             ok, detail = run_ubverify(client, "drill")
             if not ok:
-                failures.append(f"{client}: {detail.splitlines()[-1]}")
-        state = load_state()
-        state["last_drill_attempt"] = time.time()
+                failures.append(f"{client}: {detail}")
+        now = time.time()
         if failures:
-            state["last_drill_failed"] = time.time()
+            update_drill_state(last_drill_attempt=now, last_drill_failed=now)
             ub.ntfy(
                 "Restore drill FAILED",
                 "\n".join(failures),
@@ -260,14 +294,13 @@ def run_monthly_drill():
                 tags="rotating_light",
             )
         else:
-            state["last_drill"] = time.time()
+            update_drill_state(last_drill_attempt=now, last_drill=now)
             ub.ntfy(
                 "Restore drill OK",
                 f"all {len(clients)} client(s) drilled; {disk_free()}",
                 priority="low",
                 tags="white_check_mark",
             )
-        save_state(state)
         log(f"monthly drill finished: {len(failures)} failure(s) of {len(clients)}")
     finally:
         with _drill_lock:
@@ -303,13 +336,14 @@ def main():
             api_down_since = None
             api_alerted = False
             try:
-                poll_once(srv, state)
-                save_state(state)
+                if poll_once(srv, state):
+                    save_poll_state(state)
             except Exception as e:
                 log(f"poll error: {type(e).__name__}: {e}")
 
         if DRILL_ENABLE:
             try:
+                state = load_state()  # the drill thread may have updated it
                 if drill_due(state) and not drill_retry_blocked(state):
                     threading.Thread(target=run_monthly_drill, daemon=True).start()
             except Exception as e:
