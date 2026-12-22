@@ -1,12 +1,13 @@
 # urbackup_prefilebackup Script
 
-This is the script I use for urbackup to back up containerized psql/sql, and dump sqlite dbs to a backup location. Provided in case it proves useful
-to someone.
+This is the script I use for urbackup to back up containerized psql/sql, and dump sqlite
+dbs to a backup location. Provided in case it proves useful to someone.
 
 ## Usage
 
-Place this file at the prefilebackup location for your install, typically `/usr/local/etc/urbackup/prefilebackup`. Add details to the variables at the
-top of the file as needed for your server.
+Place this file at the prefilebackup location for your install, typically
+`/usr/local/etc/urbackup/prefilebackup`. Add details to the variables at the top of the
+file as needed for your server.
 
 | Array name | Usage | Purpose |
 | --- | --- | --- |
