@@ -35,7 +35,8 @@ backup_pgsql() {
 		touch "$filename"
 		chmod 600 "$filename"
 		if ! docker exec -i "$container" pg_dumpall "${PGSQL_ARGS[$container]}" > "$filename"; then
-			echo "pg_dumpall returned a non-zero exit code for $container! see $filename for output."
+			echo "pg_dumpall returned a non-zero exit code for $container, cleaning up $filename"
+			rm -f "${filename?}"
 		fi
 		rotate_backup "$filename"
 	done
@@ -55,7 +56,8 @@ backup_maria() {
                 touch "$filename"
                 chmod 600 "$filename"
                 if ! docker exec -i "$container" mariadb-dump --all-databases "${MARIADB_ARGS[$container]}" > "$filename"; then
-                        echo "mariadbdump returned a non-zero exit code for $container! see $filename for output."
+                        echo "mariadbdump returned a non-zero exit code for $container, cleaning up $filename"
+			rm -f "${filename?}"
                 fi
                 rotate_backup "$filename"
         done
@@ -72,7 +74,8 @@ backup_sqlite() {
 		touch "$filename"
 		chmod 600 "$filename"
 		if ! sqlite3 "$path" .dump > "$filename"; then
-			echo "sqlite3 returned a non-zero exit code for $path! see $filename for output."
+			echo "sqlite3 returned a non-zero exit code for $path, cleaning up $filename"
+			rm -f "${filename?}"
 		fi
 		rotate_backup "$filename"
 	done
@@ -86,7 +89,7 @@ rotate_backup() {
 	if [ "${#backups[@]}" -gt "$RETENTION" ]; then
 		for i in "${backups[@]:${RETENTION}}"; do
 			echo "rotating backup $i"
-			[ -f "$i" ] && rm -f "$i"
+			[ -f "$i" ] && rm -f "${i?}"
 		done
 	fi
 }
@@ -97,4 +100,5 @@ mkdir -m700 -p "$BACKUP_LOCATION"
 backup_pgsql
 backup_maria
 backup_sqlite
+echo "Finished prefilebackup script"
 exit 0
