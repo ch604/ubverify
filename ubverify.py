@@ -2,7 +2,7 @@
 """ubverify.py - validate UrBackup backup contents and run restore drills.
 
   ubverify.py verify       [--client NAME] [--pick latest|oldest] [--min-age N]
-                           [--manifest PATH] [--required-from-server]
+                           [--manifest PATH] [--[no-]required-from-server]
   ubverify.py drill        [--client NAME] [--pick latest|oldest] [--keep-workdir]
                            [--manifest PATH]
   ubverify.py print-config [--client NAME] [--manifest PATH]
@@ -34,6 +34,7 @@ from ubcommon import (
     MANIFEST,
     MIN_AGE_MIN,
     REPORT_DIR,
+    REQUIRED_FROM_SERVER,
     SCAN_LIMIT,
     Checks,
     ManifestError,
@@ -607,6 +608,14 @@ def cmd_verify(args):
     def verify(client, backup, cfg, checks):
         if args.required_from_server:
             apply_server_required(cfg, client, backup, srv)
+        if cfg.get("required") is None:  # an explicit [] disables it on purpose
+            checks.add(
+                "structure",
+                "required list",
+                False,
+                f"no required list for {client}; path presence is not checked",
+                warn=True,
+            )
         verify_backup(backup, cfg, checks)
 
     return run_clients(args, "verify", "Backup verification", args.min_age, verify)
@@ -651,9 +660,10 @@ def main(argv=None):
     )
     ap.add_argument(
         "--required-from-server",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=REQUIRED_FROM_SERVER,
         help="derive `required` globs from the client's server-side "
-        "'Default directories to backup' setting",
+        "'Default directories to backup' setting (env: REQUIRED_FROM_SERVER=1)",
     )
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("verify", help="validate latest backup contents")

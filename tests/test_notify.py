@@ -112,3 +112,13 @@ def test_child_is_silent_and_failures_are_summarised(monkeypatch, tmp_path):
     monkeypatch.setattr(un, "UBVERIFY", script)
     monkeypatch.setenv("NTFY_TOPIC", "topic")
     assert un.run_ubverify("host", "drill") == (False, "[dumps] db: truncated")
+
+
+def test_child_warnings_reach_the_daemon_log(monkeypatch, tmp_path, capsys):
+    script = tmp_path / "ubverify.py"
+    script.write_text("print('[t] WARN [structure] required list: none')\n")
+    monkeypatch.setattr(un, "UBVERIFY", script)
+    assert un.run_ubverify("host", "verify") == (True, "ok")
+    assert (
+        "verify host: WARN [structure] required list: none" in capsys.readouterr().out
+    )

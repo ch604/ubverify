@@ -178,3 +178,42 @@ def test_sqlite_drill_rebuilds_text_dump(backup):
     assert {"configs valid", f"sqlite restore db.{STAMP}.sqlite"} <= {
         c["name"] for c in checks.items
     }
+
+
+@pytest.mark.parametrize(
+    "manifest, default_dirs, status",
+    [
+        ({}, "/dumps", "pass"),  # derived from the server
+        ({}, "/missing", "fail"),
+        ({}, None, "warn"),  # nothing on the server, nothing to fall back to
+        ({"required": ["dumps/*"]}, None, "pass"),  # manifest fallback
+        ({"required": []}, None, None),  # disabled on purpose
+    ],
+)
+def test_required_from_server(
+    backup, tmp_path, monkeypatch, manifest, default_dirs, status
+):
+    (backup / "dumps/file").write_text("x")
+    monkeypatch.setattr(uv, "REQUIRED_FROM_SERVER", True)
+    monkeypatch.setattr(uv, "open_server", object)
+    monkeypatch.setattr(uv, "get_client_default_dirs", lambda *_: default_dirs)
+    results = []
+    monkeypatch.setattr(
+        uv.Checks, "junit", lambda self, *_, **__: results.extend(self.items)
+    )
+    path = tmp_path / "m.json"
+    path.write_text(json.dumps({"defaults": manifest}))
+    code = uv.main(["--manifest", str(path), "verify"])
+    assert [c["status"] for c in results if "required" in c["name"]] == (
+        [status] if status else []
+    )
+    assert code == (1 if status == "fail" else 0)
+
+
+def test_flag_overrides_environment(backup, tmp_path, monkeypatch):
+    monkeypatch.setattr(uv, "REQUIRED_FROM_SERVER", True)
+    monkeypatch.setattr(uv, "open_server", lambda: pytest.fail("API was used"))
+    path = tmp_path / "m.json"
+    path.write_text("{}")
+    args = ["--manifest", str(path), "--no-required-from-server", "verify"]
+    assert uv.main(args) == 0

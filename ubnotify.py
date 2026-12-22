@@ -37,6 +37,7 @@ UBVERIFY = ub.BASE_DIR / "ubverify.py"
 
 # Failed checks as logged by ubcommon.Checks: "[time] FAIL [group] name: detail"
 FAIL_LINE_RE = re.compile(r"^\[[^\]]+\] FAIL (.*)")
+WARN_LINE_RE = re.compile(r"^\[[^\]]+\] WARN (.*)")
 
 # The poll loop and the drill thread both write the state file. The drill keys
 # belong to the drill thread; the poll loop owns everything else.
@@ -139,9 +140,12 @@ def run_ubverify(client, mode, *flags):
         # this daemon sends the notification; keep the child from sending its own
         env={**os.environ, "NTFY_TOPIC": ""},
     )
+    lines = (r.stdout + r.stderr).strip().splitlines()
+    for ln in lines:
+        if m := WARN_LINE_RE.match(ln):
+            log(f"{mode} {client}: WARN {m.group(1)}")
     if r.returncode == 0:
         return True, "ok"
-    lines = (r.stdout + r.stderr).strip().splitlines()
     failed = [m.group(1) for ln in lines if (m := FAIL_LINE_RE.match(ln))]
     return False, "\n".join(failed[:8] or lines[-8:]) or f"exit {r.returncode}"
 

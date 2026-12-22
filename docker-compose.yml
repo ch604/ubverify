@@ -34,6 +34,9 @@ services:
       - URBACKUP_API=http://host.docker.internal:55414/x
       - URBACKUP_USER=admin
       - URBACKUP_PASS=changeme
+      # Uncomment to check each client's server-side "Default directories to
+      # backup" instead of the manifest's `required` lists.
+      #- REQUIRED_FROM_SERVER=1
       - POLL_SECONDS=300
       - STALE_DAYS=3
       - MIN_AGE_MIN=10

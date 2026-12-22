@@ -38,6 +38,9 @@ URBACKUP_API = os.environ.get("URBACKUP_API", "http://127.0.0.1:55414/x")
 URBACKUP_USER = os.environ.get("URBACKUP_USER", "admin")
 URBACKUP_PASS = os.environ.get("URBACKUP_PASS", "")
 
+# Derive `required` from the client's server-side "Default directories to backup".
+REQUIRED_FROM_SERVER = os.environ.get("REQUIRED_FROM_SERVER", "0") == "1"
+
 # Pattern that identifies a backup directory under BACKUP_ROOT/<client>.
 DEFAULT_TS_PATTERN = r"^\d{6}-\d{4}$"
 

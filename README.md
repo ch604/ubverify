@@ -115,9 +115,11 @@ The short version:
 ## Required list from server settings
 
 Hand-maintained `required` lists drift from what is actually configured in the UrBackup
-UI. With `--required-from-server`, `ubverify.py` reads the client's server-side
+UI. With `REQUIRED_FROM_SERVER=1` in the environment (off by default), both the daemon and
+`ubverify.py` read the client's server-side
 **Default directories to backup** setting (`default_dirs`, including group/global inheritance)
-through the API and derives the `required` globs from it:
+through the API and derive the `required` globs from it. For a single manual run, use
+`--required-from-server`, or `--no-required-from-server` to override the environment:
 
 ```bash
 docker exec -ti ubverify python3 ubverify.py \
@@ -149,6 +151,10 @@ How the mapping works:
   `default_dirs` is empty (e.g. the directories are configured on the client itself, where
   the server cannot read them) or nothing is derivable. `print-config` with the flag shows
   the exact list that verify will use.
+- With this enabled, `required` can be left out of the manifest, but it is then no longer
+  there as a fallback. If a client ends up with no list at all, `verify` logs a `WARN` (also
+  shown in `docker compose logs ubverify`) and runs the other checks. An explicit
+  `"required": []` disables the check without a warning.
 
 ## Notifications
 
@@ -317,6 +323,7 @@ passed via `env_file:`.
 | `MANIFEST` | `/opt/ubverify/manifest.json` | manifest file or directory; `--manifest` overrides |
 | `URBACKUP_API` | `http://127.0.0.1:55414/x` | UrBackup API base URL; the compose file uses `host.docker.internal` because the server is on host networking |
 | `URBACKUP_USER` / `URBACKUP_PASS` | *(unset)* | API credentials; anonymous login is tried first, an admin account is the reliable path |
+| `REQUIRED_FROM_SERVER` | 0 | change to `1` to derive `required` from each client's server-side default directories; see [above](#required-list-from-server-settings) |
 | `NTFY_URL` | `https://ntfy.sh` | ntfy server base URL |
 | `NTFY_TOPIC` | *(unset)* | ntfy topic; leave unset to disable notifications |
 | `NTFY_TOKEN` | *(unset)* | bearer token for protected topics |
