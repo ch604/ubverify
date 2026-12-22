@@ -27,11 +27,25 @@ jobs:
         run: ruff check --output-format=github .
       - name: Python format
         run: ruff format --check .
+      - name: Python types
+        run: mypy ubcommon.py ubnotify.py ubverify.py
       - name: Shell lint
         run: shellcheck urbackup_prefilebackup
 
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version-file: .python-version
+      - name: Install dev requirements
+        run: pip install -r requirements-dev.txt
+      - name: Tests, including real restore drills
+        run: pytest
 
   container-build:
+    needs: [lint, test]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -57,13 +71,28 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest,enable={{is_default_branch}}
-      - name: Build and push
-        uses: docker/build-push-action@v7
+      - name: Build for smoke test
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
-          file: ./Dockerfile
-          push: ${{ github.event_name != 'pull_request' }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          load: true
+          pull: true
+          no-cache: ${{ github.event_name == 'schedule' }}
+          tags: ubverify:smoke
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - name: Smoke test
+        run: |
+          docker run --rm -v "$PWD/manifest.json.example:/opt/ubverify/manifest.json:ro" \
+            ubverify:smoke python3 ubverify.py --client host-a print-config
+          docker run --rm ubverify:smoke \
+            sh -ec 'python3 -c "import ubnotify, urbackup_api"; pg_restore --version; docker --version'
+      # reuses the layers this builder has just built and tested
+      - name: Push
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}

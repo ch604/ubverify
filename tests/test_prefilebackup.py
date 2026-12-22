@@ -1,0 +1,55 @@
+"""Run urbackup_prefilebackup with a stub docker command."""
+
+import subprocess
+from pathlib import Path
+
+SCRIPT = Path(__file__).parent.parent / "urbackup_prefilebackup"
+
+
+def run(tmp_path, containers, args="", docker_exit=0):
+    dumps = tmp_path / "db.backups"  # the dot is deliberate
+    dumps.mkdir(exist_ok=True)
+    stub = tmp_path / "bin" / "docker"
+    stub.parent.mkdir(exist_ok=True)
+    stub.write_text(
+        "#!/bin/bash\n[[ $1 == container ]] && { echo true; exit; }\n"
+        f"printf '<%s>' \"$@\"\nexit {docker_exit}\n"
+    )
+    stub.chmod(0o755)
+    text = SCRIPT.read_text()
+    for old, new in {
+        "PGSQL_CONTAINERS=()": f"PGSQL_CONTAINERS=({containers})",
+        "declare -A PGSQL_ARGS": f"declare -A PGSQL_ARGS\n{args}",
+        "/home/db-backups": str(dumps),
+    }.items():
+        assert text.count(old) == 1
+        text = text.replace(old, new)
+    env = {"PATH": f"{stub.parent}:/usr/bin:/bin"}
+    subprocess.run(["bash", "-c", text], env=env, check=True)
+    return dumps
+
+
+def test_arguments_are_split_and_optional(tmp_path):
+    dumps = run(tmp_path, "app other", 'PGSQL_ARGS["other"]="-U immich"')
+    (app,) = dumps.glob("app.*.psql")
+    (other,) = dumps.glob("other.*.psql")
+    assert app.read_text() == "<exec><-i><app><pg_dumpall>"
+    assert other.read_text() == "<exec><-i><other><pg_dumpall><-U><immich>"
+
+
+def test_failed_dump_is_removed(tmp_path):
+    assert list(run(tmp_path, "app", docker_exit=1).iterdir()) == []
+
+
+def test_rotation_only_touches_the_same_name_and_type(tmp_path):
+    dumps = tmp_path / "db.backups"
+    dumps.mkdir()
+    for name, ext in (("app", "psql"), ("app", "sql"), ("app-db", "psql")):
+        for day in range(1, 7):
+            (dumps / f"{name}.2026-01-0{day}T00:00:00+00:00.{ext}").touch()
+    run(tmp_path, "app")
+    kept = sorted(p.name for p in dumps.glob("app.*.psql"))
+    assert len(kept) == 5
+    assert kept[0].startswith("app.2026-01-03")
+    assert len(list(dumps.glob("app.*.sql"))) == 6
+    assert len(list(dumps.glob("app-db.*"))) == 6

@@ -34,6 +34,7 @@ scripts.
 - [Scheduling](#scheduling)
 - [Trust boundaries and limitations](#trust-boundaries-and-limitations)
 - [Troubleshooting](#troubleshooting)
+- [Development](#development)
 
 The `ubverify` image ships three files under `/opt/ubverify`:
 
@@ -448,3 +449,12 @@ The container schedules itself; nothing external is required.
   - Field names in the wrapper's usage response (`lastbackup`, `lastbackup_image`,
     `file_ok`, `image_ok`, `files`/`images`) can differ between versions. The log shows
     which field failed; rename it in `poll_once`.
+
+## Development
+
+```bash
+pip install -r requirements-dev.txt
+ruff check . && ruff format --check . && mypy ubcommon.py ubnotify.py ubverify.py
+pytest                   # includes real restore drills in throwaway containers
+pytest -m "not docker"   # quick run without docker
+```
