@@ -136,7 +136,7 @@ Notes:
 - Files are checked for freshness with a warning instead of a failure. This is good for upload directories where regular new files are expected.
 - `.gz` files are decompressed transparently for checks and for the drill.
 - Config files are checked for a NUL byte in the header (binary file with a config extension) before parsing.
-- Checks that are disabled (`[]`, `null`, or absent) are skipped with a log line and produce no result. Nothing is treated as "passed by default".
+- Checks that are disabled (`[]` or absent) are skipped with a log line and produce no result. Nothing is treated as "passed by default".
 
 `--pick latest|oldest` selects which backup to inspect. `--min-age MIN` (default 10) skips a backup whose directory was modified within the last
 `MIN` minutes so a still-running backup is not verified mid-write; if none is old enough, the latest is used anyway.
@@ -267,7 +267,7 @@ The container schedules itself; nothing external is required.
 
 - Manifest errors on startup
   - The log lists every problem at once, e.g. `hosts.host-b.flat_files: must be a JSON array of glob strings, got str; use [] to disable`. JSON `"[]"` is
-    a string, not an empty list; write `[]` unquoted or `null`.
+    a string, not an empty list; write `[]` unquoted.
 
 - `manifest not found` / wrong host name
   - The client key must match the directory name under `/backups` exactly. `print-config` without `--client` lists what the verifier sees.

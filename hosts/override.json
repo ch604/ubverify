@@ -5,7 +5,7 @@
   "configs": ["etc/**"],
   "dumps": {
     "postgres": ["dumps/pgsql/*.sql.gz"],
-    "mariadb": null,
+    "mariadb": [],
     "sqlite": ["dumps/sqlite/*.sqlite"]
   },
   "images": {

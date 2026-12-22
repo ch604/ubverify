@@ -21,7 +21,7 @@
     "host-b": {
       "required": ["var/www/**/*", "dumps/**/*"],
       "flat_files": ["var/www/**/*"],
-      "configs": ["etc/nginx/conf.d/*"],
+      "configs": ["etc/myapp/conf/*.ini"],
       "dumps": {
         "postgres": ["dumps/pgsql/*.psql.gz"],
         "mariadb": [],
@@ -36,8 +36,8 @@
       "flat_files": ["srv/app/data/**/*"],
       "configs": ["srv/app/config/*.yml"],
       "dumps": {
-        "postgres": null,
-        "mariadb": null,
+        "postgres": [],
+        "mariadb": [],
         "sqlite": ["srv/app/dumps/db/*.sqlite"]
       }
     }

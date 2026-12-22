@@ -35,7 +35,6 @@ uncompressed extension.
 
 import argparse
 import configparser
-import crossplane
 import gzip
 import hashlib
 import json
@@ -59,7 +58,7 @@ STATE_DIR = Path(os.environ.get("STATE_DIR", "/state"))
 DRILL_DIR = Path(os.environ.get("DRILL_DIR", "/drill"))
 REPORT_DIR = Path(os.environ.get("REPORT_DIR", "/reports"))
 MIN_AGE_MIN = int(os.environ.get("MIN_AGE_MIN", "10"))
-STRICT_CONF = {".json", ".toml", ".ini", ".cfg", ".yaml", ".yml", ".xml", ".conf"}
+STRICT_CONF = {".json", ".toml", ".ini", ".cfg", ".yaml", ".yml", ".xml"}
 DRILL_MAX_AGE_DAYS = int(os.environ.get("DRILL_MAX_AGE_DAYS", "35"))
 GZIP_MAGIC = b"\x1f\x8b"
 
@@ -592,9 +591,6 @@ def parse_config(f):
             list(yaml.safe_load_all(text))
         elif ext == ".xml":
             ET.fromstring(text)
-        elif ext == ".conf":
-            if crossplane.parse(text)["status"] == "failed":
-                raise SyntaxError("Invalid nginx config syntax")
     except Exception as e:
         return f"{type(e).__name__}: {e}"
     return None

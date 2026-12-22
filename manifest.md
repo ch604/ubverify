@@ -62,7 +62,7 @@ Every key in a section (whether under `defaults`, `hosts.<client>`, or a per-hos
 
 ### Disabling a check
 
-An empty array, `[]` or `null`, disables that check/group; the verifier logs `[files] flat_files not configured; skipping` and adds no result for it.
+An empty array, `[]`, disables that check/group; the verifier logs `[files] flat_files not configured; skipping` and adds no result for it.
 An absent key behaves the same.
 
 Because `dumps` and `images` are objects, overrides merge per kind: a host that sets `"dumps": { "mariadb": [] }` disables only MariaDB dumps and
