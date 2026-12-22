@@ -16,7 +16,7 @@ RUN python -m pip install --no-cache-dir -r /requirements.txt
 
 WORKDIR /opt/ubverify
 COPY ubcommon.py ubverify.py ubnotify.py /opt/ubverify/
-RUN touch /opt/ubverify/manifest.json
-RUN chmod +x /opt/ubverify/ubverify.py /opt/ubverify/ubnotify.py
+RUN touch /opt/ubverify/manifest.json \
+      && chmod +x /opt/ubverify/ubverify.py /opt/ubverify/ubnotify.py
 
 CMD ["python3", "-u", "/opt/ubverify/ubnotify.py"]

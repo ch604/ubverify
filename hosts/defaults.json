@@ -5,7 +5,7 @@
   "configs": ["config/**/*"],
   "dumps": {
     "postgres": ["dumps/*.psql"],
-    "mariadb": ["dumps/*.sql*"],
+    "mariadb": ["dumps/*.sql", "dumps/*.sql.gz"],
     "sqlite": ["dumps/*.sqlite"]
   },
   "images": {

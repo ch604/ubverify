@@ -1,8 +1,8 @@
 {
   "max_age_days": 14,
-  "required": ["var/www/**", "dumps/**"],
-  "flat_files": ["var/www/**"],
-  "configs": ["etc/**"],
+  "required": ["var/www/**/*", "dumps/**/*"],
+  "flat_files": ["var/www/**/*"],
+  "configs": ["etc/**/*"],
   "dumps": {
     "postgres": ["dumps/pgsql/*.sql.gz"],
     "mariadb": [],

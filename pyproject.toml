@@ -1,5 +1,5 @@
 [tool.mypy]
-disable_error_code = "import-not-found"
+disable_error_code = ["import-not-found", "import-untyped"]
 
 [tool.ruff]
 line-length = 88

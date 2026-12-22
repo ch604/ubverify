@@ -24,11 +24,14 @@ services:
     restart: always
     depends_on:
       - urbackup
+    extra_hosts:
+      - host.docker.internal:host-gateway
     environment:
       - NTFY_URL=https://ntfy.sh
       - NTFY_TOPIC=urbackup
       - NTFY_TOKEN=tk_changeme
-      - URBACKUP_API=http://urbackup:55414/x
+      # urbackup uses host networking, so reach it through the docker host
+      - URBACKUP_API=http://host.docker.internal:55414/x
       - URBACKUP_USER=admin
       - URBACKUP_PASS=changeme
       - POLL_SECONDS=300
