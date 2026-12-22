@@ -71,12 +71,24 @@ backup_maria() {
 
 backup_sqlite() {
 	local path nicepath
+	SQLITE_IMAGE="keinos/sqlite3:latest"
 	for path in "${SQLITE_PATHS[@]}"; do
 		nicepath="${path//[.\/]/_}"
 		echo "backing up sqlite file $path"
 		dump_to "${BACKUP_LOCATION}/${nicepath}.${STARTTIME}.sqlite" \
-			sqlite3 "$path" .dump \
-			&& rotate_backup "$nicepath" sqlite
+			docker run \
+			--rm \
+                	--network none \
+                	--user 0:0 \
+                	--security-opt label=disable \
+                	--mount "type=bind,source=$(dirname "$path"),target=/db" \
+                	"$SQLITE_IMAGE" \
+                	sqlite3 \
+                	-readonly \
+        		-cmd ".timeout 10000" \
+                	"/db/$(basename "$path")" \
+                	.dump \
+		&& rotate_backup "$nicepath" sqlite
 	done
 }
 
