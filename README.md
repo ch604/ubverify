@@ -51,21 +51,21 @@ The `ubverify` image ships three files under `/opt/ubverify`:
 1. **Download the compose file and example configs**:
 
    ```bash
-   mkdir -p /opt/urbackup # make sure theres plenty of room here for restore drills!
-   wget -O /opt/urbackup/docker-compose.yml https://raw.githubusercontent.com/ch604/ubverify/refs/heads/main/docker-compose.yml
-   wget -O /opt/urbackup/manifest.json https://raw.githubusercontent.com/ch604/ubverify/refs/heads/main/manifest.json.example
+   mkdir -p /opt/ubverify # make sure theres plenty of room here for restore drills!
+   wget -O /opt/ubverify/docker-compose.yml https://raw.githubusercontent.com/ch604/ubverify/refs/heads/main/docker-compose.yml
+   wget -O /opt/ubverify/manifest.json https://raw.githubusercontent.com/ch604/ubverify/refs/heads/main/manifest.json.example
    ```
 
-2. **Describe your hosts** in `/opt/urbackup/manifest.json` (or switch to the directory
-   layout, `MANIFEST=/etc/ubverify/hosts`, if you want more flexibility). Start with `print-config`
+2. **Describe your hosts** in `/opt/ubverify/manifest.json` (or switch to the directory
+   layout, `MANIFEST=/opt/ubverify/hosts`, if you want more flexibility). Start with `print-config`
    and `verify` against one host until the globs match what UrBackup actually wrote. Note
    that the shared flags go *before* the subcommand:
 
    ```bash
-   docker run --rm -v "$PWD/manifest.json:/etc/ubverify/manifest.json:bind,ro" \
+   docker run --rm -v "$PWD/manifest.json:/opt/ubverify/manifest.json:bind,ro" \
      ghcr.io/ch604/ubverify:latest \
      python3 /opt/ubverify/ubverify.py --client host-a print-config
-   docker run --rm -v "$PWD/manifest.json:/etc/ubverify/manifest.json:bind,ro" \
+   docker run --rm -v "$PWD/manifest.json:/opt/ubverify/manifest.json:bind,ro" \
      -v /srv/urbackup:/backups:ro \
      ghcr.io/ch604/ubverify:latest \
      python3 /opt/ubverify/ubverify.py --client host-a verify
@@ -122,7 +122,7 @@ through the API and derives the `required` globs from it:
 docker exec -ti ubverify python3 ubverify.py \
   --client host-a --required-from-server verify
 docker exec -ti ubverify python3 ubverify.py \
-  --required-from-server print-config --client host-a
+  --client host-a --required-from-server print-config
 ```
 
 How the mapping works:
@@ -186,9 +186,11 @@ group element helps to identify related log lines.
 | `files` | `flat files non-empty` | `flat_files` matches at least one file and none is 0 bytes; reports file count and total MiB |
 | `files` | `flat files freshness` | newest matched file is within `max_age_days` (warn, not fail) |
 | `configs` | `configs valid` | files exist, none is empty, and syntax for `.json`/`.toml`/`.ini`/`.cfg`/`.yaml`/`.yml`/`.xml` files parse |
-| `dumps` | `postgres <file>` | custom format (`PGDMP`) lists ≥1 `TABLE` under `pg_restore --list`; plain SQL contains `CREATE TABLE` |
+| `dumps` | `postgres <file>` | custom format (`PGDMP`) lists ≥1 `TABLE` and `pg_restore` can read it to the end; plain SQL contains `CREATE TABLE` and the `dump complete` trailer |
 | `dumps` | `mariadb <file>` | `MariaDB dump` header, `CREATE TABLE`, and `Dump completed` trailer |
-| `dumps` | `sqlite <file>` | binary DB passes `PRAGMA integrity_check` with ≥1 table; text `.dump` contains `CREATE TABLE` |
+| `dumps` | `sqlite <file>` | binary DB passes `PRAGMA integrity_check` with ≥1 table; text `.dump` contains `CREATE TABLE` and ends with `COMMIT;` |
+| `dumps` | `<kind> dumps present` | reported as a failure when the configured globs match no file |
+| `dumps` | `<kind> <file> freshness` | reported as a failure when the newest dump is more than `dump_max_age_days` (default 2) older than the backup |
 
 Notes:
 
@@ -201,6 +203,9 @@ Notes:
 - A 0-byte dump fails with an explicit `dump is empty (0 bytes)` message. This is a different
   failure from a truncated one, and usually a sign that the dump command failed on the client
   at backup time (see [troubleshooting](#troubleshooting)).
+- If a dump job fails and leaves no file behind, the newest dump in the backup is an older
+  one. The freshness check catches this. Raise `dump_max_age_days` in the manifest for
+  hosts that dump less often than every two days.
 - For plain-SQL dumps the `CREATE TABLE` probe scans the first `SCAN_LIMIT_MB` (default
   64, `0` for unlimited) of decompressed content; a failure hints at that limit. Large
   clusters whose alphabetically-earlier databases produce hundreds of MiB before the first
@@ -227,7 +232,9 @@ backup is not verified mid-write; if none is old enough, the latest is used anyw
    and the copied configs are parsed again.
 2. **Postgres:** each dump matched by `dumps.postgres` is restored into a throwaway
    container from `images.postgres` (custom format via `pg_restore`, plain SQL via `psql`)
-   then the count of non-system tables must be > 0.
+   then the count of non-system tables across all databases must be > 0. Any SQL error
+   fails the drill, except those expected in a fresh cluster (such as existing or missing
+   roles). If a dump needs an extension, set `images.postgres` to an image that has it.
 3. **MariaDB:** same shape, `images.mariadb`, import via the `mariadb` client, count of
    non-system tables must be > 0.
 4. **SQLite:** binary databases are opened read-only and integrity-checked; text `.dump`
@@ -289,8 +296,8 @@ Exit status: `0` passed, `1` check failures, `2` manifest or configuration error
 | Container path | Source | Mode | Purpose |
 | --- | --- | --- | --- |
 | `/backups` | your UrBackup backup storage | `ro` | verify and drill both read the tree directly, and calculate disk usage |
-| `/var/run/docker.sock` | host socket | `ro` | create throwaway DB drill containers |
-| `/etc/ubverify/manifest.json` (or `/etc/ubverify/hosts`) | `./manifest.json` (or `./hosts`) | `ro` | manifest file or folder |
+| `/var/run/docker.sock` | host socket | `rw` | create throwaway DB drill containers |
+| `/opt/ubverify/manifest.json` (or `/opt/ubverify/hosts`) | `./manifest.json` (or `./hosts`) | `ro` | manifest file or folder |
 | `/state` | volume `ubverify-state` | `rw` | tracking state in `notifier.json` |
 | `/reports` | `./reports` | `rw` | JUnit XML |
 | `/restore-drill` | tmpfs (or bind mount with room) | `rw` | scratch space for the restore drill |
@@ -303,8 +310,8 @@ passed via `env_file:`.
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `BACKUP_ROOT` | `/backups` | root of the backup tree: `<root>/<client>/<YYMMDD-HHMM>/` |
-| `MANIFEST` | `/etc/ubverify/manifest.json` | manifest file or directory; `--manifest` overrides |
-| `URBACKUP_API` | `http://127.0.0.1:55414/x` | UrBackup API base URL |
+| `MANIFEST` | `/opt/ubverify/manifest.json` | manifest file or directory; `--manifest` overrides |
+| `URBACKUP_API` | `http://127.0.0.1:55414/x` | UrBackup API base URL; the compose file uses `host.docker.internal` because the server is on host networking |
 | `URBACKUP_USER` / `URBACKUP_PASS` | *(unset)* | API credentials; anonymous login is tried first, an admin account is the reliable path |
 | `NTFY_URL` | `https://ntfy.sh` | ntfy server base URL |
 | `NTFY_TOPIC` | *(unset)* | ntfy topic; leave unset to disable notifications |
@@ -350,8 +357,12 @@ The container schedules itself; nothing external is required.
 - The dump globs are the verifier's weakest point on a new host: a pattern that matches
   nothing is a failure, but a pattern that matches *the wrong file* fails the format
   check for that file (which is loud, not silent).
-- `ubverify` writes only to `/state`, `/reports` and `/restore-drill`. It does not touch
-  the backup tree and has no write access to it.
+- **The Docker socket gives `ubverify` root-equivalent access to the host**, including
+  write access to the backups, and mounting it `ro` does not change that. It is only used
+  for Postgres and MariaDB drills; if you do not run those, remove the mount.
+- `ubverify` itself writes only to `/state`, `/reports` and `/restore-drill`. It does
+  not touch
+  the backup tree, which is mounted read-only.
 - The ntfy token and UrBackup password sit in `ubverify.env`; keep it `chmod 600` and out
   of version control. Prefer a topic on your own ntfy server or a token-protected one for
   anything with hostnames.
@@ -382,8 +393,9 @@ The container schedules itself; nothing external is required.
 - `required-from-server` produced unexpected patterns, or fell back to the manifest
   - Every derivation decision is logged with a `[required-from-server]` prefix, including
     entries stored without their parent (`/home/db-backups/` stored as `db-backups/**/*`)
-    and entries that could not be located at all. Run `print-config --required-from-server
-    --client <name>` to see the exact list. A fallback to the manifest means the API was
+    and entries that could not be located at all. Run `--required-from-server
+    --client <name> print-config` to see the exact list. A fallback to the manifest
+    means the API was
     unreachable or `default_dirs` was empty (client-managed settings). Check `URBACKUP_API`
     and credentials in the log.
 

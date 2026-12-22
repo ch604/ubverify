@@ -14,7 +14,12 @@ import re
 import shutil
 import time
 import urllib.request
+import xml.etree.ElementTree as ET
+import zlib
+from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 BASE_DIR = Path(__file__).resolve().parent  # dir containing ubverify.py
 
@@ -106,7 +111,16 @@ def ntfy(title, body, priority="default", tags=""):
 # =============================================================== manifest
 
 MANIFEST_TOP_KEYS = {"defaults", "hosts"}
-SECTION_KEYS = {"max_age_days", "required", "flat_files", "configs", "dumps", "images"}
+SECTION_KEYS = {
+    "max_age_days",
+    "dump_max_age_days",
+    "required",
+    "flat_files",
+    "configs",
+    "dumps",
+    "images",
+}
+AGE_KEYS = ("max_age_days", "dump_max_age_days")
 DUMP_KINDS = {"postgres", "mariadb", "sqlite"}
 IMAGE_KEYS = {"postgres", "mariadb"}
 
@@ -150,11 +164,12 @@ def validate_section(cfg, label, errs):
             errs.append(
                 f"{label}: unknown key '{k}' (expected one of {sorted(SECTION_KEYS)})"
             )
-    mad = cfg.get("max_age_days")
-    if mad is not None and (
-        not isinstance(mad, (int, float)) or isinstance(mad, bool) or mad <= 0
-    ):
-        errs.append(f"{label}: max_age_days must be a positive number")
+    for key in AGE_KEYS:
+        age = cfg.get(key)
+        if age is not None and (
+            not isinstance(age, (int, float)) or isinstance(age, bool) or age <= 0
+        ):
+            errs.append(f"{label}: {key} must be a positive number")
 
     for key in ("required", "flat_files", "configs"):
         v = cfg.get(key)
@@ -368,6 +383,10 @@ def expand(root, patterns):
     return sorted(out)
 
 
+# Everything a truncated or corrupt (gzip) file can raise while being read.
+READ_ERRORS = (OSError, EOFError, zlib.error)
+
+
 def is_gzip(path):
     try:
         with open(path, "rb") as fh:
@@ -384,7 +403,7 @@ def read_head(path, n=8192):
     try:
         with open_maybe_gz(path) as fh:
             return fh.read(n)
-    except OSError, EOFError:
+    except READ_ERRORS:
         return b""
 
 
@@ -398,7 +417,7 @@ def read_tail(path, n=4096):
                     break
                 buf = (buf + chunk)[-n:]
         return buf
-    except OSError, EOFError:
+    except READ_ERRORS:
         return b""
 
 
@@ -417,7 +436,7 @@ def scan_for(path, needles, limit=None):
                     if n in buf:
                         found.add(n)
                 tail, total = buf[-64:], total + len(chunk)
-    except OSError, EOFError:
+    except READ_ERRORS:
         pass
     return found
 
@@ -443,6 +462,18 @@ def materialize(src, work):
     return dst
 
 
+@contextmanager
+def plain_file(src):
+    """Yield a path to the uncompressed content of src, for tools that need a
+    real file. Gzip content goes to a temporary directory under DRILL_DIR."""
+    if not is_gzip(src):
+        yield src
+        return
+    DRILL_DIR.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix="verify-", dir=DRILL_DIR) as tmp:
+        yield materialize(src, Path(tmp))
+
+
 # ------------------------------------------- latest dump per database
 
 DUMP_EXTS = (".gz", ".psql", ".sql", ".sqlite", ".dump", ".bak", ".txt")
@@ -463,6 +494,23 @@ def dump_name_parts(path):
     if m:
         return m.group("prefix"), m.group("ts")
     return name, ""
+
+
+def dump_time(path):
+    """When a dump was taken: its filename timestamp, else its mtime."""
+    try:
+        ts = datetime.fromisoformat(dump_name_parts(path)[1])
+    except ValueError:
+        return path.stat().st_mtime
+    return (ts if ts.tzinfo else ts.replace(tzinfo=UTC)).timestamp()
+
+
+def backup_time(backup):
+    """When a backup was started: its directory name, else its mtime."""
+    try:
+        return datetime.strptime(backup.name, "%y%m%d-%H%M").timestamp()
+    except ValueError:
+        return backup.stat().st_mtime
 
 
 def latest_per_prefix(files, group, kind):
@@ -508,8 +556,6 @@ class Checks:
         return [c for c in self.items if c["status"] == "fail"]
 
     def junit(self, path, suite="ubverify"):
-        import xml.etree.ElementTree as ET
-
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
         root = ET.Element(

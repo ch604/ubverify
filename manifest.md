@@ -45,8 +45,8 @@ hosts/
 ```
 
 Each `<client>.json` is validated with the same rules as a host section of the
-single-file layout; `hosts` is not a valid key inside it. The file is matched
-case-insensitively on the first hit (`host-a.json`, then `Host-A.json`).
+single-file layout; `hosts` is not a valid key inside it. The file name must match the
+client directory name exactly, including case.
 
 ## Section keys
 
@@ -57,6 +57,7 @@ lines.
 | Key | Type | Default | Group | What the verifier does with it |
 | --- | --- | --- | --- | --- |
 | `max_age_days` | number > 0 | unset | none | Warns when the newest file matched by `flat_files` is older than this. |
+| `dump_max_age_days` | number > 0 | 2 | dumps | Fails when the newest dump of a database is more than this much older than the backup. |
 | `required` | array of globs | `[]` | structure | For each pattern: at least one matching **file** must exist. |
 | `flat_files` | array of globs | `[]` | files | At least one matching file must exist, none may be 0 bytes; reports file count and total size. |
 | `configs` | array of globs | `[]` | configs | Matching files must exist and be non-empty; `.json`, `.toml`, `.ini`, `.cfg`, `.yaml`, `.yml`, `.xml` must parse. |
@@ -83,13 +84,17 @@ the same directories.
 ### What each dump check accepts
 
 - **Postgres:** custom format (`PGDMP` magic): `pg_restore --list` must succeed and list
-  at least one `TABLE`. Anything else is treated as plain SQL and must contain
-  `CREATE TABLE` in its first 64 MiB.
+  at least one `TABLE`, and `pg_restore` must be able to read the file to its end.
+  Anything else is treated as plain SQL and must contain `CREATE TABLE` in its first
+  64 MiB and end with the `dump complete` trailer.
 - **MariaDB:** a text dump whose header contains `MariaDB dump` or `MySQL dump`,
   containing `CREATE TABLE`, and ending with the `Dump completed` trailer.
 - **SQLite:** a binary database (magic `SQLite format 3`) must pass
   `PRAGMA integrity_check` and contain at least one table. Anything else is treated as a
-  `.dump` text and must contain `CREATE TABLE`.
+  `.dump` text, which must contain `CREATE TABLE` and end with `COMMIT;`.
+
+A configured dump glob that matches no file **fails** too. If the `defaults` list a dump
+kind that a host does not have, set it to `[]` for that host.
 
 A file matched by a dump glob that does not meet its check **fails**, so keep each glob
 limited to files of that kind. Files ending in `.gz` are decompressed transparently for
@@ -145,7 +150,8 @@ strings:
 Also rejected: unknown keys in a section, unknown top-level keys (only `defaults` and
 `hosts`), unknown dump kinds (only `postgres`, `mariadb`, `sqlite`), unknown image keys
 (only `postgres`, `mariadb`), a non-object `defaults`/`hosts`/`dumps`/`images`, an empty
-or whitespace-padded pattern, and a non-positive or non-numeric `max_age_days`.
+or whitespace-padded pattern, and a non-positive or non-numeric
+`max_age_days` or `dump_max_age_days`.
 
 All errors in a file are collected and printed at once:
 
@@ -185,13 +191,13 @@ The effective config for a client is `defaults` deep-merged with the client's se
 
 ```bash
 # What the verifier actually resolved for one client (defaults + overrides)
-docker run --rm ubverify python3 /opt/ubverify/ubverify.py print-config --client host-a
+docker exec -ti ubverify python3 /opt/ubverify/ubverify.py --client host-a print-config
 
 # Validate and run the content checks against the latest backup
-docker run --rm ubverify python3 /opt/ubverify/ubverify.py verify --client host-a
+docker exec -ti ubverify python3 /opt/ubverify/ubverify.py --client host-a verify
 
 # See the exact files on disk if a pattern still matches nothing
-docker run --rm ubverify sh -lc 'find /backups/host-a -maxdepth 4 | head -50'
+docker exec -ti ubverify sh -lc 'find /backups/host-a -maxdepth 4 | head -50'
 ```
 
 ## Complete example
