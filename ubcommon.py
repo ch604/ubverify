@@ -558,15 +558,7 @@ def open_server():
     return None
 
 
-def _setting_value(raw):
-    # Newer server settings come wrapped as {"value": "..."}.
-    if isinstance(raw, dict) and "value" in raw:
-        return raw["value"]
-    return raw
-
-
-def get_client_default_dirs(srv, client):
-    """The client's effective 'Default directories to backup' string, or None."""
+def get_client_setting(srv, client, setting: str):
     fn = getattr(srv, "get_client_settings", None)
     if fn is None:
         return None
@@ -577,14 +569,17 @@ def get_client_default_dirs(srv, client):
         return None
     if not st:
         return None
-    raw = (
-        st.get("default_dirs")
-        if isinstance(st, dict)
-        else getattr(st, "default_dirs", None)
-    )
-    raw = _setting_value(raw)
-    if isinstance(raw, str) and raw.strip():
-        return raw
+    raw = st.get(setting) if isinstance(st, dict) else getattr(st, setting, None)
+    if isinstance(raw, dict) and "value" in raw:
+        return raw["value"]
+    return raw
+
+
+def get_client_default_dirs(srv, client):
+    """The client's effective 'Default directories to backup' string, or None."""
+    st = get_client_setting(srv, client, "default_dirs")
+    if isinstance(st, str) and st.strip():
+        return st
     return None
 
 

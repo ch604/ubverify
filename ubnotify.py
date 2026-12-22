@@ -116,6 +116,18 @@ def run_ubverify(client, mode):
     return False, "\n".join(tail) or f"exit {r.returncode}"
 
 
+def images_enabled(srv, client):
+    """False when UrBackup's 'Do not do image backups' (no_images) is truthy.
+    None when the setting cannot be read"""
+    try:
+        s = ub.get_client_setting(srv, client, "no_images")
+        if isinstance(s, bool):
+            return not s
+        return str(s).strip().lower() not in ("1", "true", "yes", "on")
+    except Exception:
+        return None
+
+
 def poll_once(srv, state):
     status = srv.get_status() if srv else None
     if status is None:
@@ -129,60 +141,68 @@ def poll_once(srv, state):
         if not name or name in ub.IGNORE_CLIENT_DIRS:
             continue
         prev = known.get(name, {})
-        lb, lbi = c.get("lastbackup"), c.get("lastbackup_image")
-        changed = lb != prev.get("lastbackup") or lbi != prev.get("lastbackup_image")
+        last_backup, last_backup_image = c.get("lastbackup"), c.get(
+            "lastbackup_image")
+        image_state = images_enabled(srv, name)
+        image_attempted = (last_backup_image or 0) > 0
+        changed = last_backup != prev.get(
+            "lastbackup") or last_backup_image != prev.get("lastbackup_image")
 
         if changed:
             if c.get("file_ok") is False:
-                events.append(
-                    ("high", f"Backup failed: {name}", "UrBackup reports file_ok=false")
-                )
-            elif c.get("image_ok") is False:
-                events.append(
-                    (
-                        "high",
-                        f"Image backup failed: {name}",
-                        "UrBackup reports image_ok=false",
-                    )
-                )
+                events.append(("high", f"Backup failed: {name}",
+                               "UrBackup reports file_ok=false"))
+            elif image_state is True or (image_state is None
+                                         and image_attempted
+                                         and c.get("image_ok") is False):
+                events.append((
+                    "high",
+                    f"Image backup failed: {name}",
+                    "UrBackup reports image_ok=false",
+                ))
             else:
                 ok, detail = run_ubverify(name, "verify")
                 if ok:
-                    events.append(
-                        (
-                            "low",
-                            f"Backup complete: {name}",
-                            f"{disk_free()}\n{usage_summary(usage.get(name))}\n"
-                            f"verify: ok",
-                        )
-                    )
+                    events.append((
+                        "low",
+                        f"Backup complete: {name}",
+                        f"{disk_free()}\n{usage_summary(usage.get(name))}\n"
+                        f"verify: ok",
+                    ))
                 else:
-                    events.append(
-                        (
-                            "high",
-                            f"Backup verification FAILED: {name}",
-                            f"{disk_free()}\n{detail}",
-                        )
-                    )
+                    events.append((
+                        "high",
+                        f"Backup verification FAILED: {name}",
+                        f"{disk_free()}\n{detail}",
+                    ))
 
         # staleness
-        last = max([x for x in (lb, lbi) if isinstance(x, (int, float))], default=0)
+        if not image_state:
+            # image backups disabled, our staleness depends only on last file backup
+            last = last_backup
+        else:
+            last = max([
+                x for x in (last_backup, last_backup_image)
+                if isinstance(x, (int, float))
+            ],
+                       default=0)
         if last and time.time() - last > STALE_DAYS * 86400:
             if not state.get(f"stale_{name}"):
                 state[f"stale_{name}"] = True
-                events.append(
-                    (
-                        "high",
-                        f"Client stale: {name}",
-                        f"last backup "
-                        f"{int((time.time() - last) / 86400)} d ago "
-                        f"(limit {STALE_DAYS})",
-                    )
-                )
+                events.append((
+                    "high",
+                    f"Client stale: {name}",
+                    f"last backup "
+                    f"{int((time.time() - last) / 86400)} d ago "
+                    f"(limit {STALE_DAYS})",
+                ))
         else:
             state.pop(f"stale_{name}", None)
 
-        known[name] = {"lastbackup": lb, "lastbackup_image": lbi}
+        known[name] = {
+            "lastbackup": last_backup,
+            "lastbackup_image": last_backup_image
+        }
 
     for pr, title, body in events:
         ub.ntfy(
