@@ -519,7 +519,7 @@ def parse_config(f):
         elif ext == ".xml":
             ET.fromstring(text)
         elif ext == ".conf":
-            if crossplane.parse(text)['status'] == 'failed':
+            if crossplane.parse(text)["status"] == "failed":
                 raise SyntaxError("Invalid nginx config syntax")
     except Exception as e:
         return f"{type(e).__name__}: {e}"
