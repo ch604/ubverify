@@ -8,21 +8,30 @@ UrBackup tells you a backup job finished. It does not tell you whether the Postg
 inside it loads, whether a config file got truncated, or whether a restore would succeed.
 This stack adds that:
 
-- **Low-priority ntfy** when a file or image backup completes cleanly, with free space on
-  the backup volume and per-host stored backup counts.
+- **Low-priority ntfy** when a file or image backup completes cleanly, with free space
+  on the backup volume and the storage each host uses.
 - **High-priority ntfy** when a backup reports failure, when content verification fails,
   when a client is stale, or when a scheduled restore drill fails.
-- **Fast validation** after every completed backup: structure, file presence, config parsing,
-  dump format and integrity; no database engines involved.
-- **Monthly restore drill**: restores flat files, configs and every dump into scratch locations
-  (throwaway Postgres/MariaDB containers, in-process SQLite), queries the result, then cleans
-  up.
+- **Fast validation** after every completed backup: file presence, config and nginx
+  syntax, dump format, completeness and age; no database engines involved.
+- **Monthly restore drill**: restores flat files, configs and every dump into scratch
+  locations (throwaway Postgres/MariaDB containers, in-process SQLite), queries the
+  result, then cleans up.
 
 The server container itself is unmodified; everything here is additional containers and
 scripts.
 
+The repo also has two optional extras:
+
+- [`urbackup_prefilebackup`](urbackup_prefilebackup.md), a script for your **clients**
+  that dumps Postgres, MariaDB and SQLite databases right before each backup, with file
+  names that the verifier understands;
+- [`ub_multiline.js`](ub_multiline.md), a browser script that makes long path lists in
+  the UrBackup web interface easier to edit.
+
 ## Contents
 
+- [How it works](#how-it-works)
 - [Quick start](#quick-start)
 - [The manifest](#the-manifest)
 - [Required list from server settings](#required-list-from-server-settings)
@@ -35,6 +44,8 @@ scripts.
 - [Trust boundaries and limitations](#trust-boundaries-and-limitations)
 - [Troubleshooting](#troubleshooting)
 - [Development](#development)
+
+## How it works
 
 The `ubverify` image ships three files under `/opt/ubverify`:
 
@@ -49,47 +60,90 @@ The `ubverify` image ships three files under `/opt/ubverify`:
 
 ## Quick start
 
-1. **Download the compose file and example configs**:
+You need Docker with the compose plugin on the UrBackup server, and at least one client
+with a finished **file** backup.
+
+1. **Download the compose file and the sample manifest:**
 
    ```bash
-   mkdir -p /opt/ubverify # make sure theres plenty of room here for restore drills!
-   wget -O /opt/ubverify/docker-compose.yml https://raw.githubusercontent.com/ch604/ubverify/refs/heads/main/docker-compose.yml
-   wget -O /opt/ubverify/manifest.json https://raw.githubusercontent.com/ch604/ubverify/refs/heads/main/manifest.json.example
+   mkdir -p /opt/ubverify && cd /opt/ubverify
+   wget https://raw.githubusercontent.com/ch604/ubverify/refs/heads/main/docker-compose.yml
+   wget -O manifest.json https://raw.githubusercontent.com/ch604/ubverify/refs/heads/main/manifest.json.example
    ```
 
-2. **Describe your hosts** in `/opt/ubverify/manifest.json` (or switch to the directory
-   layout, `MANIFEST=/opt/ubverify/hosts`, if you want more flexibility). Start with `print-config`
-   and `verify` against one host until the globs match what UrBackup actually wrote. Note
-   that the shared flags go *before* the subcommand:
+2. **Edit `docker-compose.yml`:**
+
+   - If UrBackup already runs elsewhere, remove the `urbackup` service, the `depends_on`
+     of `ubverify`, and point `URBACKUP_API` to your server.
+   - Replace every `/path/to/...`. Both services must use the same backup folder. Give
+     `/restore-drill` room for the largest set of files and dumps of a single client.
+   - Set `URBACKUP_USER` and `URBACKUP_PASS` to an UrBackup admin account.
+   - Set `NTFY_TOPIC` to a unique name and subscribe to it in the ntfy app. Topics on
+     `ntfy.sh` are public, so use a token or your own server for anything sensitive.
+   - Set `TZ` to your time zone in both services.
+   - The file contains passwords: `chmod 600 docker-compose.yml`.
+
+3. **See what UrBackup wrote**, since the manifest has to match it:
 
    ```bash
-   docker run --rm -v "$PWD/manifest.json:/opt/ubverify/manifest.json:bind,ro" \
-     ghcr.io/ch604/ubverify:latest \
-     python3 /opt/ubverify/ubverify.py --client host-a print-config
-   docker run --rm -v "$PWD/manifest.json:/opt/ubverify/manifest.json:bind,ro" \
-     -v /srv/urbackup:/backups:ro \
-     ghcr.io/ch604/ubverify:latest \
-     python3 /opt/ubverify/ubverify.py --client host-a verify
+   ls /path/to/your/backup/folder                  # one directory per client
+   ls /path/to/your/backup/folder/<client>/        # one directory per backup
+   ls /path/to/your/backup/folder/<client>/<YYMMDD-HHMM>/
    ```
 
-   More information in [the manifest docs](#the-manifest) below.
+   A directory may be stored under its full path (`home/db-backups/`) or only its last
+   part (`db-backups/`), depending on what else the client backs up.
 
-3. **Bring up the stack**:
+4. **Describe your hosts in `manifest.json`.** Rename the sample hosts to your client
+   directory names, and delete what you do not need. A small manifest is a fine start:
+
+   ```json
+   {
+     "hosts": {
+       "my-client": {
+         "required": ["etc/**/*", "db-backups/*"],
+         "dumps": { "postgres": ["db-backups/*.psql"] }
+       }
+     }
+   }
+   ```
+
+   The [sample](manifest.json.example) covers three kinds of hosts:
+
+   | Host | Shows |
+   | --- | --- |
+   | `host-a` | a Docker host that dumps its databases with [`urbackup_prefilebackup`](urbackup_prefilebackup.md) |
+   | `host-b` | a web server with nginx configs, uploads and one MariaDB database |
+   | `host-c` | plain files, without databases |
+
+5. **Try it by hand** until the result is what you expect. This needs neither the API
+   nor ntfy. Options go *before* the subcommand:
+
+   ```bash
+   alias ubtest='docker run --rm -v /path/to/your/backup/folder:/backups:ro \
+     -v /opt/ubverify/manifest.json:/opt/ubverify/manifest.json:ro \
+     ghcr.io/ch604/ubverify:latest python3 ubverify.py'
+   ubtest --client my-client print-config   # the settings that apply to this client
+   ubtest --client my-client verify         # check its latest backup
+   ```
+
+6. **Start the stack:**
 
    ```bash
    docker compose up -d
    docker compose logs -f ubverify
    ```
 
-   The first run seeds tracking state from the current backup list and does not notify for
-   past backups. Notifications start with the next completed backup.
+   The first poll only records the current backups. Notifications start with the next
+   completed backup.
 
-4. **Run one drill by hand** before trusting the schedule:
+7. **Run one drill by hand** before trusting the schedule:
 
    ```bash
-   docker exec -ti ubverify \
-     python3 /opt/ubverify/ubverify.py --client host-a drill --keep-workdir
+   docker exec -ti ubverify python3 ubverify.py --client my-client drill
    ```
+
+   Add `--keep-workdir` after `drill` to look at the restored files afterwards.
 
 ## The manifest
 
@@ -107,9 +161,10 @@ The short version:
   `<client>.json`).
 - Per-host sections deep-merge over defaults; objects merge per key (one dump kind, one
   image), arrays and scalars replace wholesale.
-- `[]` (or an absent key) disables that check.
-- Patterns are relative to `/backups/<client>/<YYMMDD-HHMM>/`, use `/` separators, and must
-  end in `/**/*` to match files at any depth. `/**` matches directories only and is rejected.
+- `[]` (or an absent key) disables that check. A pattern list that matches no file
+  fails.
+- Patterns are relative to `/backups/<client>/<YYMMDD-HHMM>/`, use `/` separators, and
+  must end in `/**/*` to match files at any depth. A trailing `/**` is rejected.
 - Exit status: `0` passed, `1` check failures, `2` manifest invalid.
 
 ## Required list from server settings
@@ -130,11 +185,12 @@ docker exec -ti ubverify python3 ubverify.py \
 
 How the mapping works:
 
-- It **replaces the manifest's `required` for that run only**. `flat_files`, `configs` and
-  `dumps` always come from the manifest, since those encode content intent, not just presence.
-- Each configured path is mapped **from itself only**: recording `/home/db-backups/` yields
-  a requirement for `home/db-backups/**/*`, never a synthesised `home/**/*`. The parent
-  folder is only present in the snapshot if `/home/` is separately backed up.
+- It **replaces the manifest's `required` for that run only**. `flat_files`, `configs`,
+  `nginx_configs` and `dumps` always come from the manifest, since those encode content
+  intent, not just presence.
+- Each configured path is mapped **from itself only**: recording `/home/db-backups/`
+  yields a requirement for `home/db-backups/**/*`, never a synthesised `home/**/*`. The
+  parent folder is only present in the snapshot if `/home/` is separately backed up.
 - Storage layout depends on what else the client backs up. With only `/home/db-backups/`
   configured, the tree may be stored directly as `db-backups/` (`home/` is not in the backup),
   while a client that also backs up `/home/` stores `home/db-backups/`. Each entry is therefore
@@ -163,12 +219,10 @@ All notifications go to one ntfy topic (`NTFY_URL/TOPIC`, default `https://ntfy.
 
 **Low priority** on a clean completed backup (file or image timestamp advanced):
 
-- host name, backup type and timestamp;
+- host name;
 - free disk space on the backup volume;
-- stored backup counts and used space for that host from UrBackup's usage API (wrapper-version
-  dependent; shown as `usage: fields unknown` and omitted gracefully if the installed wrapper
-  exposes different names);
-- the verification verdict for file backups (pass / failure with details).
+- storage used by that host, split into files and images, from UrBackup's usage API;
+- the verification verdict.
 
 **High priority** on:
 
@@ -188,7 +242,7 @@ group element helps to identify related log lines.
 | Group | Check | Passes when |
 | --- | --- | --- |
 | `structure` | `backup selected` | the chosen `<YYMMDD-HHMM>` directory exists |
-| `structure` | `required <pattern>` | at least one **file** matches each `required` pattern (manifest, or derived from server settings with `--required-from-server`) |
+| `structure` | `required <pattern>` | at least one **file** matches each `required` pattern (manifest, or derived from [server settings](#required-list-from-server-settings)) |
 | `files` | `flat files non-empty` | `flat_files` matches at least one file and none is 0 bytes; reports file count and total MiB |
 | `files` | `flat files freshness` | newest matched file is within `max_age_days` (warn, not fail) |
 | `configs` | `configs valid` | files exist, none is empty, and syntax for `.json`/`.toml`/`.ini`/`.cfg`/`.yaml`/`.yml`/`.xml` files parse |
@@ -201,18 +255,19 @@ group element helps to identify related log lines.
 
 Notes:
 
-- A file matched by a dump glob that does not meet its check fails. Keep dump globs specific
-  to that kind.
-- Dump checks run against the **newest dump per database**, not every file the glob matched:
-  the filename prefix (everything before the ISO timestamp) groups the files, and older
-  ones are skipped with a log line. Filenames without a recognizable timestamp are always
-  kept. The timestamp pattern is configurable with `DUMP_TS_PATTERN`.
-- A 0-byte dump fails with an explicit `dump is empty (0 bytes)` message. This is a different
-  failure from a truncated one, and usually a sign that the dump command failed on the client
-  at backup time (see [troubleshooting](#troubleshooting)).
-- If a dump job fails and leaves no file behind, the newest dump in the backup is an older
-  one. The freshness check catches this. Raise `dump_max_age_days` in the manifest for
-  hosts that dump less often than every two days.
+- A file matched by a dump glob that does not meet its check fails. Keep dump globs
+  specific to that kind.
+- Dump checks run against the **newest dump per database**, not every file the glob
+  matched: the filename prefix (everything before the ISO timestamp) groups the files,
+  and older ones are skipped with a log line. A file without a recognizable timestamp
+  counts as a database of its own. The timestamp pattern is configurable with
+  `DUMP_TS_PATTERN`.
+- A 0-byte dump fails with an explicit `dump is empty (0 bytes)` message. This is a
+  different failure from a truncated one, and usually a sign that the dump command
+  failed on the client at backup time (see [troubleshooting](#troubleshooting)).
+- If a dump job fails and leaves no file behind, the newest dump in the backup is an
+  older one. The freshness check catches this. Raise `dump_max_age_days` in the manifest
+  for hosts that dump less often than every two days.
 - For plain-SQL dumps the `CREATE TABLE` probe scans the first `SCAN_LIMIT_MB` (default
   64, `0` for unlimited) of decompressed content; a failure hints at that limit. Large
   clusters whose alphabetically-earlier databases produce hundreds of MiB before the first
@@ -221,8 +276,9 @@ Notes:
   upload directories where regular new files are expected.
 - `.gz` files are detected by content, not extension, and decompressed transparently for
   checks and for the drill.
-- Config files are checked for a NUL byte in the header (binary file with a config extension)
-  before parsing.
+- Config files with other extensions only have to exist and not be empty.
+- Config files are checked for a NUL byte in the header (binary file with a config
+  extension) before parsing.
 - nginx files are checked for syntax only: truncation, unbalanced braces or quotes, and
   an unterminated last directive. This is not `nginx -t`: includes, certificates,
   directive names and arguments are not checked. See [nginx configs](manifest.md#nginx-configs).
@@ -268,18 +324,26 @@ retries daily after a failure (`DRILL_RETRY_HOURS`).
 
 ## CLI usage
 
-The shared flags do belong **before** the subcommand:
+Options go **before** the subcommand, except `--keep-workdir`:
+
+```text
+ubverify.py [options] verify
+ubverify.py [options] drill [--keep-workdir]
+ubverify.py [options] print-config
+```
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--client NAME` | all clients | only this client |
+| `--manifest PATH` | `MANIFEST` | manifest file or directory |
+| `--pick latest\|oldest` | `latest` | which backup to use (`verify`, `drill`) |
+| `--min-age MIN` | `MIN_AGE_MIN` | minutes a backup must be untouched (`verify`, `drill`) |
+| `--[no-]required-from-server` | `REQUIRED_FROM_SERVER` | take `required` from the server (`verify`, `print-config`) |
+
+For example, inside the running container:
 
 ```bash
-docker exec -ti ubverify \
-  python3 ubverify.py [--client NAME] [--manifest PATH] [--pick latest|oldest]
-                      [--min-age MIN] [--required-from-server] verify
-docker exec -ti ubverify \
-  python3 ubverify.py [--client NAME] [--manifest PATH] [--pick latest|oldest]
-                      [--required-from-server] drill [--keep-workdir]
-docker exec -ti ubverify \
-  python3 ubverify.py [--client NAME] [--manifest PATH] [--required-from-server]
-                      print-config
+docker exec -ti ubverify python3 ubverify.py --client my-client verify
 ```
 
 - Without `--client`, every client directory under `BACKUP_ROOT` is processed. Hidden
@@ -287,12 +351,13 @@ docker exec -ti ubverify \
   `urbackup_tmp_files`, `clients`) are excluded; the `IGNORE_CLIENT_DIRS` env var adds
   further names to that exclusion list.
 - `--client` names the client directory under `/backups` exactly and bypasses discovery.
-- One JUnit XML report per client is always written to `REPORT_DIR`
+- `verify` and `drill` write one JUnit XML report per client to `/reports`
   (`verify-<client>.xml`, `drill-<client>.xml`), with one test case per check, grouped
-  as `ubverify.<client>.<group>`. This is what a CI job can consume.
+  as `ubverify.<client>.<group>` or `ubverify.drill.<client>.<group>`. This is what a CI
+  job can consume.
 - `verify` and `drill` send their own ntfy (low on success, high on failure) when run by
   hand; the daemon silences them and sends its own. To suppress
-  notifications for CI runs, leave `NTFY_TOPIC` unset for that invocation.
+  notifications for one run, use `docker exec -e NTFY_TOPIC= ...`.
 - `print-config` prints the resolved, merged manifest for each client (including the
   derived `required` list when `--required-from-server` is given) and validates it. It
   is the fastest way to see what the verifier will do.
@@ -326,7 +391,7 @@ passed via `env_file:`.
 | `BACKUP_ROOT` | `/backups` | root of the backup tree: `<root>/<client>/<YYMMDD-HHMM>/` |
 | `MANIFEST` | `/opt/ubverify/manifest.json` | manifest file or directory; `--manifest` overrides |
 | `URBACKUP_API` | `http://127.0.0.1:55414/x` | UrBackup API base URL; the compose file uses `host.docker.internal` because the server is on host networking |
-| `URBACKUP_USER` / `URBACKUP_PASS` | *(unset)* | API credentials; anonymous login is tried first, an admin account is the reliable path |
+| `URBACKUP_USER` / `URBACKUP_PASS` | `admin` / *(unset)* | API credentials; anonymous login is tried first, an admin account is the reliable path |
 | `REQUIRED_FROM_SERVER` | 0 | change to `1` to derive `required` from each client's server-side default directories; see [above](#required-list-from-server-settings) |
 | `NTFY_URL` | `https://ntfy.sh` | ntfy server base URL |
 | `NTFY_TOPIC` | *(unset)* | ntfy topic; leave unset to disable notifications |
@@ -334,11 +399,12 @@ passed via `env_file:`.
 | `MIN_AGE_MIN` | 10 | time (in minutes) backup directory must be untouched before it counts as settled |
 | `POLL_SECONDS` | 300 | API poll interval (in seconds) |
 | `STALE_DAYS` | 3 | age (in days) after which a client with no new backup alerts |
-| `DRILL_ENABLE` | 0 | change to `1` to run monthly drills from the daemon |
+| `DRILL_ENABLE` | 0 | `1` runs monthly drills from the daemon; the sample compose file turns this on |
 | `DRILL_MAX_AGE_DAYS` | 35 | maximum age (in days) of the last drill before it is considered overdue |
 | `DRILL_RETRY_HOURS` | 24 | minimum time between drill attempts after a failed drill |
 | `SCAN_LIMIT_MB` | 64 | how much of a text dump (decompressed) the `CREATE TABLE` probes scan; `0` for unlimited |
 | `IGNORE_CLIENT_DIRS` | *(unset)* | comma-separated extra directory names under `BACKUP_ROOT` to treat as server-internal rather than clients |
+| `TZ` | UTC | time zone of the logs and of UrBackup's directory names; use the same one as the server |
 | `DUMP_TS_PATTERN` | ISO 8601 format | regex with named groups `prefix` and `ts` for parsing database backup filenames. Default matches `date -u -Iseconds`. Validated at startup; the `ts` group must sort lexicographically. |
 
 Some variables do not need to be customized since they are internal or defined by UrBackup,
@@ -365,10 +431,10 @@ The container schedules itself; nothing external is required.
 ## Trust boundaries and limitations
 
 - The backup tree is treated as **data, not instructions**. The verifier only parses it.
-  Config files are fed to `json`/`tomllib`/`configparser`/`yaml` and never executed.
-  `sqlite` dump text is loaded with `executescript` into a scratch database. SQLite SQL
-  cannot call out of the file, but it can create large tables, so the drill volume should
-  have headroom.
+  Config files are fed to `json`/`tomllib`/`configparser`/`yaml`/`crossplane` and never
+  executed. `sqlite` dump text is loaded with `executescript` into a scratch database.
+  SQLite SQL cannot call out of the file, but it can create large tables, so the drill
+  volume should have headroom.
 - The dump globs are the verifier's weakest point on a new host: a pattern that matches
   nothing is a failure, but a pattern that matches *the wrong file* fails the format
   check for that file (which is loud, not silent).
@@ -376,50 +442,65 @@ The container schedules itself; nothing external is required.
   write access to the backups, and mounting it `ro` does not change that. It is only used
   for Postgres and MariaDB drills; if you do not run those, remove the mount.
 - `ubverify` itself writes only to `/state`, `/reports` and `/restore-drill`. It does
-  not touch
-  the backup tree, which is mounted read-only.
-- The ntfy token and UrBackup password sit in `ubverify.env`; keep it `chmod 600` and out
-  of version control. Prefer a topic on your own ntfy server or a token-protected one for
-  anything with hostnames.
-- Verification does not prove *application-level* correctness. A dump with tables and rows
-  restores, but only your own application checks prove the data is the right data. Add a
-  host-specific shell check or a CI job if you need that.
+  not touch the backup tree, which is mounted read-only.
+- The ntfy token and UrBackup password sit in `docker-compose.yml`, or the file you pass
+  with `env_file:`; keep it `chmod 600` and out of version control. Prefer a topic on
+  your own ntfy server or a token-protected one for anything with hostnames.
+- Verification does not prove *application-level* correctness. A dump with tables and
+  rows restores, but only your own application checks prove the data is the right data.
+  Add a host-specific shell check or a CI job if you need that.
 - `--required-from-server` trusts the server's view of a client's configuration. When
   directories are configured on the client itself, the server cannot see them and the
   manifest's `required` is used instead. This is logged, not silent.
 
 ## Troubleshooting
 
-- `IsADirectoryError` on container startup
-  - Docker will create a directory if you add a volume which doesnt already have a local
-    path, so your `/opt/ubverify/manifest.json` may have been created as a folder. Delete
-    this folder, create a real manifest.json, and then restart the container.
+- The container does not start: `not a directory`, or a mount error for `manifest.json`
+  - Docker creates a directory when the source of a volume does not exist, so
+    `/opt/ubverify/manifest.json` may have become one. Delete it, create the real file
+    and start the container again.
 
 - `required <pattern>: 0 file(s)` although the directory has files
-  - The pattern matched directories, not files. `dir/**` yields directories only; use
-    `dir/**/*`. The verifier rejects `/**` patterns outright. To see where files actually
-    landed:
+  - The path is stored differently than you expect, or the pattern only matches
+    directories: `dir/*` does not look into subdirectories, `dir/**/*` does. To see
+    where files actually landed:
 
      ```bash
-     docker compose run --rm ubverify \
+     docker exec -ti ubverify \
       sh -lc 'find /backups/<client> -maxdepth 4 | head -50'
      ```
 
 - `required-from-server` produced unexpected patterns, or fell back to the manifest
-  - Every derivation decision is logged with a `[required-from-server]` prefix, including
-    entries stored without their parent (`/home/db-backups/` stored as `db-backups/**/*`)
-    and entries that could not be located at all. Run `--required-from-server
-    --client <name> print-config` to see the exact list. A fallback to the manifest
-    means the API was
-    unreachable or `default_dirs` was empty (client-managed settings). Check `URBACKUP_API`
-    and credentials in the log.
+  - Every derivation decision is logged with a `[required-from-server]` prefix,
+    including entries stored without their parent (`/home/db-backups/` stored as
+    `db-backups/**/*`) and entries that could not be located at all. Run
+    `--required-from-server --client <name> print-config` to see the exact list. A
+    fallback to the manifest means the API was unreachable or `default_dirs` was empty
+    (client-managed settings). Check `URBACKUP_API` and credentials in the log.
+  - A directory with a custom name in UrBackup (`/path|name`) is looked up by its path
+    only and may not be found. Use the manifest's `required` for such clients.
 
 - Verify fails with `dump is empty (0 bytes)`
-  - The dump command failed on the client at backup time, but the `prefilebackup` script
-    left the empty file in place and exited 0, so the backup completed and snapshotted
-    garbage. Fix it on the client: add `set -o pipefail` to the script (otherwise a failed
-    dump piped through compression still looks successful) and remove the file on failure,
-    so the absence is obvious and retention stops snapshotting empty files.
+  - The dump command failed on the client, but its script kept the empty file. The
+    current [`urbackup_prefilebackup`](urbackup_prefilebackup.md) removes failed dumps;
+    in your own script, do the same and use `set -o pipefail` if you compress dumps.
+
+- Verify fails with `newest dump is ... older than the backup`
+  - The last dumps failed and were removed, or the database is dumped less often than
+    `dump_max_age_days`. Look for errors in the client's backup log in UrBackup.
+
+- Verify fails with `<kind> dumps present: no files matched`
+  - The host has no such dumps, but inherits the globs from `defaults`. Set the kind to
+    `[]` for that host.
+
+- Verify fails with `end-of-dump marker missing`
+  - The dump is incomplete, often because the disk was full or the dump was interrupted.
+    For SQLite, `sqlite3` may be too old for the database; see [the script's
+    notes](urbackup_prefilebackup.md#sqlite).
+
+- A config fails with `MissingSectionHeaderError` or a YAML `ConstructorError`
+  - The file has a known extension, but another format (such as a `.cfg` file that is
+    not INI) or uses application-specific YAML tags. Use narrower `configs` patterns.
 
 - Verify fails with `no CREATE TABLE in scan window` on a large dump
   - The probe reads the first `SCAN_LIMIT_MB` of decompressed content. Confirm with
@@ -428,44 +509,45 @@ The container schedules itself; nothing external is required.
 
 - A phantom client like `urbackup` or `clients` shows up in `print-config` / verify output
   - Those are the server's own storage-internal directories: `urbackup` holds server
-    metadata, `urbackup_tmp_files` is a staging area, and `clients` holds symlinks to each
-    client's most recent backup. They are excluded automatically. If something else
-    server-internal appears, add its name to `IGNORE_CLIENT_DIRS` in `ubverify.env`
-    (comma-separated).
+    metadata, `urbackup_tmp_files` is a staging area, and `clients` holds symlinks to
+    each client's most recent backup. They are excluded automatically. If something else
+    server-internal appears, add its name to `IGNORE_CLIENT_DIRS` (comma-separated).
 
 - Manifest errors on startup
-  - The log lists every problem at once, e.g. `hosts.host-b.flat_files: must be a JSON
-    array of glob strings, got str; use [] to disable`. JSON `"[]"` is a string, not an
+  - The log lists every problem at once, for example `hosts.host-b: must be an object`.
+    See [type strictness](manifest.md#type-strictness). JSON `"[]"` is a string, not an
     empty list; write `[]` unquoted.
 
-- `manifest not found` / wrong host name
-  - The client key must match the directory name under `/backups` exactly. `print-config`
-    without `--client` lists what the verifier sees.
+- `manifest not found`, or a host uses the wrong settings
+  - The client key must match the directory name under `/backups` exactly.
+    `print-config` without `--client` lists what the verifier sees.
 
 - No notifications
-  - `NTFY_TOPIC` unset disables them silently; check `ubverify.env` is actually passed.
-    On first start no notice is sent until the next completed backup by design. `docker
-    compose logs ubverify` shows `ntfy publish failed` with the HTTP error.
+  - `NTFY_TOPIC` unset disables them silently. On first start no notice is sent until
+    the next completed backup by design. `docker compose logs ubverify` shows `ntfy
+    publish failed` with the HTTP error.
 
 - Drill fails with `docker CLI not found`
   - The image installs the docker CLI; the container also needs `/var/run/docker.sock`
     mounted. Check the mount and that the host's socket group allows access.
 
 - Drill containers left behind
-  - Names start with `ubverify-drill-pg-` / `ubverify-drill-my-`. The script removes them
-    in a `finally` block; on SIGKILL they can linger. Run `docker rm -f $(docker ps -aq
-    --filter name=ubverify-drill)`.
-
-- API attribute errors from `ubnotify`
-  - Field names in the wrapper's usage response (`lastbackup`, `lastbackup_image`,
-    `file_ok`, `image_ok`, `files`/`images`) can differ between versions. The log shows
-    which field failed; rename it in `poll_once`.
+  - Names start with `ubverify-drill-pg-` / `ubverify-drill-my-`. The script removes
+    them after each dump, but not if `ubverify` is stopped in the middle of a drill. Run
+    `docker rm -f $(docker ps -aq --filter name=ubverify-drill)`.
 
 ## Development
+
+The code needs Python 3.14 or newer.
 
 ```bash
 pip install -r requirements-dev.txt
 ruff check . && ruff format --check . && mypy ubcommon.py ubnotify.py ubverify.py
+shellcheck urbackup_prefilebackup
 pytest                   # includes real restore drills in throwaway containers
 pytest -m "not docker"   # quick run without docker
 ```
+
+The tests also check that `hosts/` and `manifest.json.example` describe the same
+manifest, that the examples in `manifest.md` are valid, and that every manifest key and
+environment variable is documented.

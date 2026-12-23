@@ -56,7 +56,7 @@ lines.
 
 | Key | Type | Default | Group | What the verifier does with it |
 | --- | --- | --- | --- | --- |
-| `max_age_days` | number > 0 | unset | none | Warns when the newest file matched by `flat_files` is older than this. |
+| `max_age_days` | number > 0 | unset | files | Warns when the newest file matched by `flat_files` is older than this. |
 | `dump_max_age_days` | number > 0 | 2 | dumps | Fails when the newest dump of a database is more than this much older than the backup. |
 | `required` | array of globs | `[]` | structure | For each pattern: at least one matching **file** must exist. |
 | `flat_files` | array of globs | `[]` | files | At least one matching file must exist, none may be 0 bytes; reports file count and total size. |
@@ -70,8 +70,9 @@ lines.
 
 ### Disabling a check
 
-An empty array, `[]`, disables that check/group; the verifier logs `[files] flat_files
-not configured; skipping` and adds no result for it. An absent key behaves the same.
+An empty array, `[]`, disables that check; the verifier logs `[files] flat_files not
+configured or empty; skipping` and adds no result for it. An absent key behaves the
+same, except that a missing `required` list logs a warning.
 
 Because `dumps` and `images` are objects, overrides merge per kind: a host that sets
 `"dumps": { "mariadb": [] }` disables only MariaDB dumps and keeps the inherited
@@ -82,12 +83,21 @@ array: `"dumps": { "postgres": [], "mariadb": [], "sqlite": [] }`
 `flat_files` because a host has none, also remove any `required` pattern that pointed at
 the same directories.
 
+### Choosing patterns
+
+Start narrow. Every file matched by a content check has to pass it:
+
+- `flat_files` fails on any 0-byte file, and software directories are full of those.
+  Point it at data such as uploads or documents, and use `required` for the rest.
+- `configs` parses every file with a known extension. A broad `etc/**/*` will find
+  `.cfg` files that are not INI, or YAML files with application-specific tags.
+
 ### What each dump check accepts
 
 - **Postgres:** custom format (`PGDMP` magic): `pg_restore --list` must succeed and list
   at least one `TABLE`, and `pg_restore` must be able to read the file to its end.
   Anything else is treated as plain SQL and must contain `CREATE TABLE` in its first
-  64 MiB and end with the `dump complete` trailer.
+  64 MiB (see `SCAN_LIMIT_MB`) and end with the `dump complete` trailer.
 - **MariaDB:** a text dump whose header contains `MariaDB dump` or `MySQL dump`,
   containing `CREATE TABLE`, and ending with the `Dump completed` trailer.
 - **SQLite:** a binary database (magic `SQLite format 3`) must pass
@@ -130,21 +140,19 @@ Patterns are matched with Python's `pathlib.Path.glob` against the backup direct
 the host:
 
 ```shell
-/backups/<client>/<YYMMDD-HHMMSS>/
+/backups/<client>/<YYMMDD-HHMM>/
 ```
 
 Rules, all enforced: the verifier rejects patterns that break them.
 
-- **Relative only.** No leading `/`. UrBackup stores a client's absolute paths without
-  the leading slash: a backup of `/opt/app` lands at `opt/app`, so the pattern is
-  `opt/app/**/*`.
+- **Relative only.** No leading `/`. UrBackup may store `/opt/app` as `opt/app` or, if
+  its parent is not backed up, as `app`. Look at a backup to see which one applies.
 - **Forward slashes only.** Backslashes are rejected.
 - **No `..`** segments.
 - **`*` does not cross `/`.** It matches files within one directory.
-- **`**` crosses directories but yields directories only, never files.** A pattern
-  ending in `/**` (or a bare `**`) matches nothing file-wise and is rejected with a
-  message telling you to use `/**/*`. Use `dir/**/*` to mean "every file at any depth
-  under `dir`".
+- **`**` crosses directories.** Use `dir/**/*` for "every file at any depth under
+  `dir`". A pattern ending in `/**` (or a bare `**`) is rejected, because what it
+  matches depends on the Python version.
 
 Examples:
 
@@ -166,10 +174,10 @@ real JSON arrays of strings:
 | --- | --- |
 | `["opt/**/*"]` | accepted |
 | `[]` | accepted; check disabled |
-| `"[]"` | **rejected**: must be a JSON array, got str |
-| `"opt/**/*"` | **rejected**: must be a JSON array, got str |
-| `null` | **rejected**: must be a JSON array, got NoneType |
-| `[123]` | **rejected**: pattern must be a non-empty string |
+| `"[]"` | **rejected**: a string, not an array |
+| `"opt/**/*"` | **rejected**: a string, not an array |
+| `null` | same as an absent key; **rejected** inside `dumps` |
+| `[123]` | **rejected**: not an array of strings |
 
 Also rejected: unknown keys in a section, unknown top-level keys (only `defaults` and
 `hosts`), unknown dump kinds (only `postgres`, `mariadb`, `sqlite`), unknown image keys
@@ -177,13 +185,23 @@ Also rejected: unknown keys in a section, unknown top-level keys (only `defaults
 or whitespace-padded pattern, and a non-positive or non-numeric
 `max_age_days` or `dump_max_age_days`.
 
-All errors in a file are collected and printed at once:
+Problems in the file structure and in `defaults` are reported together at startup:
 
-```shell
-[2026-12-21 15:47:07] manifest error: hosts.host-b.flat_files: must be a JSON array of
-glob strings, got str; use [] to disable
-[2026-12-21 15:47:07] manifest error: hosts.host-b.dumps.mysql: unknown dump kind
-(supported: postgres, mariadb, sqlite)
+```text
+[2026-12-22 15:47:07] manifest error:
+[2026-12-22 15:47:07] errors in /opt/ubverify/manifest.json:
+defaults.max_age_days: must be a positive number
+hosts.host-b: must be an object
+```
+
+A host section is checked when that client's turn comes, after merging it with
+`defaults`. Run `print-config` without `--client` to check all of them:
+
+```text
+[2026-12-22 15:47:07] manifest error:
+[2026-12-22 15:47:07] errors for client 'host-b':
+flat_files: must be a JSON array of strings, e.g. ["opt/**/*"]; use [] to disable
+dumps.mysql: unknown key (expected ['mariadb', 'postgres', 'sqlite'])
 ```
 
 Exit status: `0` all checks passed, `1` one or more checks failed, `2` manifest invalid
@@ -226,52 +244,7 @@ docker exec -ti ubverify sh -lc 'find /backups/host-a -maxdepth 4 | head -50'
 
 ## Complete example
 
-`/srv/urbackup/manifest.json`:
-
-```json
-{
-  "defaults": {
-    "max_age_days": 8,
-    "required": ["opt/**/*", "home/db-backups/*"],
-    "flat_files": ["opt/**/*"],
-    "configs": ["etc/**/*.conf", "etc/**/*.json"],
-    "dumps": {
-      "postgres": ["home/db-backups/*.psql"],
-      "mariadb": ["home/db-backups/*.sql"],
-      "sqlite": ["home/db-backups/*.sqlite3"]
-    },
-    "images": {
-      "postgres": "postgres:17",
-      "mariadb": "mariadb:11"
-    }
-  },
-  "hosts": {
-    "home.computer": {
-      "flat_files": ["username/**/*"],
-      "required": ["username/**/*"],
-      "configs": ["username/config/**/*"],
-      "dumps": {
-        "postgres": ["username/dumps/pgsql/*.psql"],
-        "mariadb": [],
-        "sqlite": ["username/dumps/sqlite/*.sqlite3"]
-      }
-    },
-    "host-b": {
-      "required": ["srv/app/**/*"],
-      "flat_files": ["srv/app/**/*"],
-      "configs": ["srv/app/*.yaml"],
-      "dumps": { "mariadb": [], "sqlite": [] }
-    }
-  }
-}
-```
-
-The equivalent directory layout:
-
-```shell
-hosts/defaults.json
-hosts/home.computer.json
-hosts/host-b.json
-```
-
-with `MANIFEST=/opt/ubverify/hosts` and the directory mounted at that path.
+[`manifest.json.example`](manifest.json.example) is a complete single-file manifest, and
+[`hosts/`](hosts) is the same manifest as a directory. To use the directory, set
+`MANIFEST=/opt/ubverify/hosts` and mount it at that path; both are prepared as comments
+in [`docker-compose.yml`](docker-compose.yml).
