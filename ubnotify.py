@@ -145,7 +145,8 @@ def run_ubverify(client, mode, *flags):
     """Run ubverify.py for one client; return (ok, failure details)."""
     r = subprocess.run(
         [sys.executable, str(UBVERIFY), "--client", client, *flags, mode],
-        check=False, capture_output=True,
+        check=False,
+        capture_output=True,
         text=True,
         # this daemon sends the notification; keep the child from sending its own
         env={**os.environ, "NTFY_TOPIC": ""},

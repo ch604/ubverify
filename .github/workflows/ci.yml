@@ -1,4 +1,4 @@
-name: Python lint and container build
+name: Lint and container build
 
 on:
   push:

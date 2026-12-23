@@ -83,7 +83,12 @@ def run_cmd(cmd, stdin=None):
     """Run a command, reporting a missing executable as exit status 127."""
     try:
         return subprocess.run(
-            cmd, check=False, stdin=stdin, capture_output=True, text=True, errors="replace"
+            cmd,
+            check=False,
+            stdin=stdin,
+            capture_output=True,
+            text=True,
+            errors="replace",
         )
     except FileNotFoundError:
         return subprocess.CompletedProcess(cmd, 127, "", f"{cmd[0]} CLI not found")
