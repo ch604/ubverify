@@ -1,7 +1,9 @@
 """Dump real databases and drill them. Needs docker; skip with -m 'not docker'."""
 
-import pytest
 import shutil
+
+import pytest
+
 import ubverify as uv
 
 pytestmark = [

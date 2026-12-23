@@ -1,7 +1,9 @@
 """Test ntfy alerts"""
 
-import pytest
 import time
+
+import pytest
+
 import ubnotify as un
 
 

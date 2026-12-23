@@ -140,10 +140,10 @@ def pattern_errors(pat):
         return errs
     if pat == "" or pat != pat.strip():
         errs.append(f"pattern {pat!r} is empty or has surrounding whitespace")
-    if pat.startswith("/") or pat.startswith("\\"):
+    if pat.startswith(("/", "\\")):
         errs.append(
             f"pattern {pat!r}: leading '/' not allowed; patterns are "
-            f"relative to the backup root (write '{pat.lstrip('/\\\\')}')"
+            f"relative to the backup root (write '{pat.lstrip('/\\')}')"
         )
     if "\\" in pat:
         errs.append(f"pattern {pat!r}: backslashes not allowed; use '/'")

@@ -4,10 +4,10 @@ disable_error_code = ["import-not-found", "import-untyped"]
 [tool.ruff]
 line-length = 88
 indent-width = 4
-target-version = "py314"
+target-version = "py315"
 
 [tool.ruff.lint]
-ignore = []
+ignore = ["BLE001"]
 
 [tool.ruff.format]
 quote-style = "double"

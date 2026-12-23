@@ -41,8 +41,8 @@ from ubcommon import (
     ManifestError,
     backup_time,
     cfg_patterns,
-    discover_clients,
     derive_required,
+    discover_clients,
     dump_patterns,
     dump_time,
     expand,
@@ -62,7 +62,6 @@ from ubcommon import (
     scan_for,
     sha256,
 )
-
 
 # Limit between a backup and its newest dump when dump_max_age_days is unset.
 DEFAULT_DUMP_MAX_AGE_DAYS = 2
@@ -84,7 +83,7 @@ def run_cmd(cmd, stdin=None):
     """Run a command, reporting a missing executable as exit status 127."""
     try:
         return subprocess.run(
-            cmd, stdin=stdin, capture_output=True, text=True, errors="replace"
+            cmd, check=False, stdin=stdin, capture_output=True, text=True, errors="replace"
         )
     except FileNotFoundError:
         return subprocess.CompletedProcess(cmd, 127, "", f"{cmd[0]} CLI not found")
