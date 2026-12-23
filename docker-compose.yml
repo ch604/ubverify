@@ -28,9 +28,13 @@ services:
     extra_hosts:
       - host.docker.internal:host-gateway
     environment:
+      # use the same time zone as urbackup; its directory names are local times
+      - TZ=America/Detroit
       - NTFY_URL=https://ntfy.sh
-      - NTFY_TOPIC=urbackup
-      - NTFY_TOKEN=tk_changeme
+      # anyone who knows a topic name on ntfy.sh can read it: pick a unique one
+      - NTFY_TOPIC=urbackup-changeme
+      # Uncomment if your topic needs an access token.
+      #- NTFY_TOKEN=tk_changeme
       # urbackup uses host networking, so reach it through the docker host
       - URBACKUP_API=http://host.docker.internal:55414/x
       - URBACKUP_USER=admin
@@ -52,7 +56,7 @@ services:
       - ubverify-state:/state
       - /opt/ubverify/reports:/reports
       - /path/to/lots/of/free/space:/restore-drill
-      - /opt/ubverify/manifest.json:/opt/ubverify/manifest.json:bind,ro
+      - /opt/ubverify/manifest.json:/opt/ubverify/manifest.json:ro
       # Per-host manifest directory (use with MANIFEST=/opt/ubverify/hosts
       # and comment out the manifest.json line above)
       #- /opt/ubverify/hosts:/opt/ubverify/hosts:ro
