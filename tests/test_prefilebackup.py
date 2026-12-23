@@ -6,13 +6,13 @@ from pathlib import Path
 SCRIPT = Path(__file__).parent.parent / "urbackup_prefilebackup"
 
 
-def run(tmp_path, containers, args="", docker_exit=0):
+def run(tmp_path, containers="", args="", docker_exit=0, running="true", **config):
     dumps = tmp_path / "db.backups"  # the dot is deliberate
     dumps.mkdir(exist_ok=True)
     stub = tmp_path / "bin" / "docker"
     stub.parent.mkdir(exist_ok=True)
     stub.write_text(
-        "#!/bin/bash\n[[ $1 == container ]] && { echo true; exit; }\n"
+        "#!/bin/bash\n[[ $1 == container ]] && { echo " + running + "; exit; }\n"
         f"printf '<%s>' \"$@\"\nexit {docker_exit}\n"
     )
     stub.chmod(0o755)
@@ -21,6 +21,7 @@ def run(tmp_path, containers, args="", docker_exit=0):
         "PGSQL_CONTAINERS=()": f"PGSQL_CONTAINERS=({containers})",
         "declare -A PGSQL_ARGS": f"declare -A PGSQL_ARGS\n{args}",
         "/home/db-backups": str(dumps),
+        **{f"{name}=()": f"{name}=({value})" for name, value in config.items()},
     }.items():
         assert text.count(old) == 1
         text = text.replace(old, new)
@@ -53,3 +54,33 @@ def test_rotation_only_touches_the_same_name_and_type(tmp_path):
     assert kept[0].startswith("app.2026-01-03")
     assert len(list(dumps.glob("app.*.sql"))) == 6
     assert len(list(dumps.glob("app-db.*"))) == 6
+
+
+def test_stopped_container_is_skipped(tmp_path):
+    dumps = run(tmp_path, "app", running="false", MARIADB_CONTAINERS="db")
+    assert list(dumps.iterdir()) == []
+
+
+def test_mariadb_dump(tmp_path):
+    (dump,) = run(tmp_path, MARIADB_CONTAINERS="db").glob("db.*.sql")
+    assert dump.read_text() == "<exec><-i><db><mariadb-dump><--all-databases>"
+    assert dump.stat().st_mode & 0o777 == 0o600
+
+
+def test_sqlite_dump_mounts_the_folder(tmp_path):
+    dumps = run(tmp_path, SQLITE_PATHS='"/opt/my app/abs.sqlite"')
+    (dump,) = dumps.glob("_opt_my app_abs_sqlite.*.sqlite")
+    command = dump.read_text()
+    # the folder, not the file: recent writes are in the -wal file next to it
+    assert "<type=bind,source=/opt/my app,target=/db>" in command
+    assert "<sqlite3><-readonly>" in command
+    assert command.endswith("</db/abs.sqlite><.dump>")
+
+
+def test_failed_sqlite_dump_keeps_older_dumps(tmp_path):
+    dumps = tmp_path / "db.backups"
+    dumps.mkdir()
+    for day in range(1, 7):
+        (dumps / f"_a_db.2026-01-0{day}T00:00:00+00:00.sqlite").touch()
+    run(tmp_path, SQLITE_PATHS="/a.db", docker_exit=1)
+    assert len(list(dumps.iterdir())) == 6

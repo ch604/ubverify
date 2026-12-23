@@ -5,7 +5,9 @@ import json
 import os
 import random
 import sqlite3
+import subprocess
 import time
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
@@ -289,3 +291,193 @@ def test_drill_restores_and_parses_nginx_files(backup, tmp_path):
     uv.run_drill("host", backup, {"nginx_configs": ["nginx.conf"]}, checks)
     assert not checks.failures()
     assert "nginx configs valid" in {c["name"] for c in checks.items}
+
+
+@pytest.mark.parametrize(
+    "name, good, bad",
+    [
+        ("a.json", '{"a": 1}', '{"a": 1'),
+        ("a.toml", "a = 1\n", "a = \n"),
+        ("a.ini", "[s]\na = 1\n", "a = 1\n"),
+        ("a.CFG", "[s]\na = 1\n", "[s\n"),
+        ("a.yaml", "a: 1\n---\nb: 2\n", "a: [1\n"),
+        ("a.yml", "a: 1\n", "a: b: c\n"),
+        ("a.xml", "<a><b/></a>", "<a><b></a>"),
+    ],
+)
+def test_config_formats(tmp_path, name, good, bad):
+    path = tmp_path / name
+    path.write_text(good)
+    assert uv.parse_config(path) is None
+    path.write_text(bad)
+    assert uv.parse_config(path)
+    path.write_bytes(good.encode() + b"\0")
+    assert "binary" in uv.parse_config(path)
+
+
+def test_configs(backup):
+    (backup / "ok.json").write_text("{}")
+    (backup / "notes.conf").write_text("{ not parsed")
+    checks = uv.Checks()
+    uv.check_configs(backup, {"configs": ["*.json", "*.conf"]}, checks, "c")
+    assert not checks.failures()
+    (backup / "empty.conf").touch()
+    (backup / "bad.json").write_text("{")
+    uv.check_configs(backup, {"configs": ["*.json", "*.conf"]}, checks, "c")
+    assert "empty.conf: empty" in details(checks)
+    assert "bad.json: JSONDecodeError" in details(checks)
+
+
+def test_flat_files(backup):
+    path = backup / "upload"
+    path.write_text("x")
+    checks = uv.Checks()
+    uv.check_flat(backup, ["upload"], checks, "f", max_age_days=1)
+    assert [c["status"] for c in checks.items] == ["pass", "pass"]
+
+    os.utime(path, (time.time() - 5 * 86400,) * 2)
+    checks = uv.Checks()
+    uv.check_flat(backup, ["upload"], checks, "f", max_age_days=1)
+    assert [c["status"] for c in checks.items] == ["pass", "warn"]
+
+    path.write_bytes(b"")
+    checks = uv.Checks()
+    uv.check_flat(backup, ["upload"], checks, "f")
+    uv.check_flat(backup, ["missing"], checks, "f")
+    assert len(checks.failures()) == 2
+
+
+def test_mariadb_dump(backup):
+    path = backup / f"dumps/db.{STAMP}.sql"
+    dump = b"-- MariaDB dump 10.19\nCREATE TABLE t (i int);\n-- Dump completed\n"
+    path.write_bytes(dump)
+    assert not verify(backup, "mariadb").failures()
+    path.write_bytes(dump[:45])
+    assert "trailer=False" in details(verify(backup, "mariadb"))
+
+
+@pytest.mark.parametrize("kind", ["postgres", "mariadb", "sqlite"])
+def test_empty_dump_fails(backup, kind):
+    (backup / f"dumps/db.{STAMP}.dump").touch()
+    assert verify(backup, kind).failures()
+
+
+def test_sqlite_dump_that_ended_in_an_error_fails(backup):
+    text = "BEGIN;\nCREATE TABLE t (i);\nROLLBACK; -- due to errors\n"
+    (backup / f"dumps/db.{STAMP}.sqlite").write_text(text)
+    assert "truncated" in details(verify(backup, "sqlite"))
+
+
+def test_scan_limit_is_mentioned_when_no_table_is_found(backup, monkeypatch):
+    (backup / f"dumps/db.{STAMP}.psql").write_bytes(b"x" * 2**21 + PG_DUMP)
+    monkeypatch.setattr(ub, "SCAN_LIMIT", 2**20)
+    assert "SCAN_LIMIT_MB=0" in details(verify(backup, "postgres"))
+    monkeypatch.setattr(ub, "SCAN_LIMIT", 0)
+    assert not verify(backup, "postgres").failures()
+
+
+def run_main(tmp_path, manifest, *args):
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps(manifest))
+    return uv.main(["--manifest", str(path), *args])
+
+
+def test_exit_status_and_report(backup, tmp_path):
+    assert run_main(tmp_path, {}, "verify") == 0
+    manifest = {"defaults": {"required": ["missing"]}}
+    assert run_main(tmp_path, manifest, "--client", "host", "verify") == 1
+    suite = ET.parse(tmp_path / "report_dir/verify-host.xml").getroot()
+    assert suite.get("name") == "ubverify.host"
+    assert suite.get("failures") == "1"
+    assert suite.find("testcase/failure") is not None
+    assert run_main(tmp_path, {"typo": {}}, "verify") == 2
+
+
+def test_client_without_backups_fails(backup, tmp_path):
+    assert run_main(tmp_path, {}, "--client", "unknown", "verify") == 1
+
+
+def test_pick_oldest(backup):
+    (backup.parent / "250101-0100").mkdir()
+    (backup.parent / "current").symlink_to(backup)
+    assert uv.pick_backup("host", "oldest").name == "250101-0100"
+
+
+def test_print_config(backup, tmp_path, monkeypatch, capsys):
+    manifest = {"defaults": {"max_age_days": 3}, "hosts": {"host": {"configs": []}}}
+    assert run_main(tmp_path, manifest, "print-config") == 0
+    out = capsys.readouterr().out
+    assert out.startswith("# host\n")
+    assert json.loads(out.split("\n", 1)[1]) == {"max_age_days": 3, "configs": []}
+
+    server_dirs(monkeypatch, "/dumps")
+    args = ("--required-from-server", "print-config")
+    assert run_main(tmp_path, manifest, *args) == 0
+    assert '"dumps/**/*"' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("keep", [True, False])
+def test_drill_workdir(backup, tmp_path, keep):
+    (backup / "file").write_text("content")
+    args = ["drill", *(["--keep-workdir"] if keep else [])]
+    assert run_main(tmp_path, {"defaults": {"flat_files": ["file"]}}, *args) == 0
+    copy = tmp_path / "drill_dir" / "host-261222-0100" / "restored" / "file"
+    assert copy.exists() is keep
+
+
+class FakeDocker:
+    """Stand-in for run_cmd: succeeds unless a word in `failures` is in the command."""
+
+    def __init__(self, output="1", **failures):
+        self.output, self.failures, self.commands = output, failures, []
+
+    def __call__(self, cmd, stdin=None):
+        self.commands.append(cmd)
+        for word, stderr in self.failures.items():
+            if word in cmd:
+                return subprocess.CompletedProcess(cmd, 1, "", stderr)
+        return subprocess.CompletedProcess(cmd, 0, self.output, "")
+
+
+@pytest.mark.parametrize(
+    "kind, failures, error",
+    [
+        ("postgres", {}, None),
+        ("mariadb", {}, None),
+        ("postgres", {"run": "no such image"}, "no such image"),
+        ("postgres", {"psql": "FATAL: broken"}, "FATAL: broken"),
+        ("mariadb", {"mariadb": "ERROR 1064"}, "ERROR 1064"),
+    ],
+)
+def test_drill_always_removes_its_containers(
+    backup, monkeypatch, kind, failures, error
+):
+    docker = FakeDocker(**failures)
+    monkeypatch.setattr(uv, "run_cmd", docker)
+    (backup / f"dumps/db.{STAMP}.sql").write_bytes(PG_DUMP)
+    checks = uv.Checks()
+    uv.run_drill("host", backup, {"dumps": {kind: ["dumps/*"]}}, checks)
+    assert details(checks) == (error or "")
+    run, *_, remove = docker.commands
+    assert "--network=none" in run
+    assert remove == ["docker", "rm", "-f", "-v", run[run.index("--name") + 1]]
+
+
+def test_drill_fails_when_nothing_was_restored(backup, monkeypatch):
+    monkeypatch.setattr(uv, "run_cmd", FakeDocker(output="0"))
+    (backup / f"dumps/db.{STAMP}.sql").write_bytes(PG_DUMP)
+    checks = uv.Checks()
+    uv.run_drill("host", backup, {"dumps": {"mariadb": ["dumps/*"]}}, checks)
+    assert details(checks).startswith("0 table(s)")
+
+
+def test_expected_postgres_restore_errors_are_ignored():
+    ignored = (
+        'ERROR:  role "postgres" already exists\n'
+        'ERROR:  role "app" does not exist\n'
+        'ERROR:  database "app" does not exist\n'
+        "ERROR:  current user cannot be dropped\n"
+        "NOTICE:  nothing\n"
+    )
+    real = 'ERROR:  extension "vector" is not available'
+    assert uv.pg_restore_errors(ignored + real) == [real]
