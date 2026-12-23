@@ -77,11 +77,21 @@ def update_drill_state(**values):
         save_state({**load_state(), **values})
 
 
+def format_size(size):
+    """Bytes as text in the largest fitting unit: 1.5 * 2**40 -> '1.5 TiB'."""
+    size /= 2**20
+    for unit in ("MiB", "GiB", "TiB"):
+        if round(size, 1) < 1024:
+            return f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{size:.1f} PiB"
+
+
 def disk_free():
     try:
         u = shutil.disk_usage(FREE_SPACE_PATH)
         return (
-            f"{u.free / 2**30:.1f} GiB free of {u.total / 2**30:.1f} GiB "
+            f"{format_size(u.free)} free of {format_size(u.total)} "
             f"({u.free / u.total * 100:.0f}%)"
         )
     except OSError as e:
@@ -123,11 +133,11 @@ def usage_summary(entry):
     parts = []
     used = get("used")
     if isinstance(used, (int, float)):
-        parts.append(f"used {used / 2**30:.1f} GiB")
+        parts.append(f"Total used space {format_size(used)}")
     for attr in ("files", "images"):
         v = get(attr)
-        if isinstance(v, (int, float)):
-            parts.append(f"{attr} {int(v)}")
+        if isinstance(v, (int, float)) and v > 0:
+            parts.append(f"{format_size(int(v))} of {attr}")
     return ", ".join(parts) if parts else "usage: fields unknown"
 
 

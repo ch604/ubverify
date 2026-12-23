@@ -122,3 +122,25 @@ def test_child_warnings_reach_the_daemon_log(monkeypatch, tmp_path, capsys):
     assert (
         "verify host: WARN [structure] required list: none" in capsys.readouterr().out
     )
+
+
+@pytest.mark.parametrize(
+    "size, text",
+    [
+        (0, "0.0 MiB"),
+        (512 * 2**20, "512.0 MiB"),
+        (2**30, "1.0 GiB"),
+        (2**40 - 1, "1.0 TiB"),  # not "1024.0 GiB"
+        (3.64 * 2**40, "3.6 TiB"),
+        (2.5 * 2**50, "2.5 PiB"),
+        (2000 * 2**50, "2000.0 PiB"),
+    ],
+)
+def test_format_size_picks_the_largest_fitting_unit(size, text):
+    assert un.format_size(size) == text
+
+
+def test_disk_free_scales_free_and_total_separately(monkeypatch):
+    usage = un.shutil._ntuple_diskusage(4 * 2**40, 3 * 2**40, 2**39)
+    monkeypatch.setattr(un.shutil, "disk_usage", lambda _path: usage)
+    assert un.disk_free() == "512.0 GiB free of 4.0 TiB (12%)"
