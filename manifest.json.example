@@ -1,14 +1,7 @@
 {
   "defaults": {
     "max_age_days": 8,
-    "required": ["config/**/*", "files/**/*", "dumps/**/*"],
-    "flat_files": ["files/**/*"],
-    "configs": ["config/**/*"],
-    "dumps": {
-      "postgres": ["dumps/pgsql/*"],
-      "mariadb": ["dumps/mariadb/*"],
-      "sqlite": ["dumps/sqlite/*"]
-    },
+    "dump_max_age_days": 2,
     "images": {
       "postgres": "postgres:17",
       "mariadb": "mariadb:11"
@@ -16,31 +9,30 @@
   },
   "hosts": {
     "host-a": {
-      "configs": ["config/**/*", "etc/**/*"]
+      "required": ["etc/**/*", "opt/**/*", "db-backups/*"],
+      "configs": ["opt/*/docker-compose.yml"],
+      "dumps": {
+        "postgres": ["db-backups/*.psql"],
+        "mariadb": ["db-backups/*.sql"],
+        "sqlite": ["db-backups/*.sqlite"]
+      }
     },
     "host-b": {
-      "required": ["var/www/**/*", "dumps/**/*"],
-      "flat_files": ["var/www/**/*"],
-      "configs": ["etc/myapp/conf/*.ini"],
+      "required": ["etc/**/*", "srv/**/*", "db-backups/*"],
+      "flat_files": ["srv/www/uploads/**/*"],
+      "configs": ["srv/www/config/*.yml", "etc/php/*/fpm/php.ini"],
       "nginx_configs": ["etc/nginx/nginx.conf", "etc/nginx/sites-available/*"],
       "dumps": {
-        "postgres": ["dumps/pgsql/*.psql.gz"],
-        "mariadb": [],
-        "sqlite": ["dumps/sqlite/*.sqlite"]
+        "mariadb": ["db-backups/*.sql"]
       },
       "images": {
-        "postgres": "postgres:15"
+        "mariadb": "mariadb:10.11"
       }
     },
     "host-c": {
-      "required": ["srv/app/**/*"],
-      "flat_files": ["srv/app/data/**/*"],
-      "configs": ["srv/app/config/*.yml"],
-      "dumps": {
-        "postgres": [],
-        "mariadb": [],
-        "sqlite": ["srv/app/dumps/db/*.sqlite"]
-      }
+      "max_age_days": 30,
+      "required": ["documents/**/*", "photos/**/*"],
+      "flat_files": ["documents/**/*"]
     }
   }
 }

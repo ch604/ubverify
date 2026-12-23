@@ -1,0 +1,5 @@
+{
+  "max_age_days": 30,
+  "required": ["documents/**/*", "photos/**/*"],
+  "flat_files": ["documents/**/*"]
+}

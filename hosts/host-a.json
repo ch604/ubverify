@@ -1,0 +1,9 @@
+{
+  "required": ["etc/**/*", "opt/**/*", "db-backups/*"],
+  "configs": ["opt/*/docker-compose.yml"],
+  "dumps": {
+    "postgres": ["db-backups/*.psql"],
+    "mariadb": ["db-backups/*.sql"],
+    "sqlite": ["db-backups/*.sqlite"]
+  }
+}

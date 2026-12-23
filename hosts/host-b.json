@@ -1,0 +1,12 @@
+{
+  "required": ["etc/**/*", "srv/**/*", "db-backups/*"],
+  "flat_files": ["srv/www/uploads/**/*"],
+  "configs": ["srv/www/config/*.yml", "etc/php/*/fpm/php.ini"],
+  "nginx_configs": ["etc/nginx/nginx.conf", "etc/nginx/sites-available/*"],
+  "dumps": {
+    "mariadb": ["db-backups/*.sql"]
+  },
+  "images": {
+    "mariadb": "mariadb:10.11"
+  }
+}
