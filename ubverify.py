@@ -14,6 +14,7 @@ Exit codes: 0 = all checks passed, 1 = check failures, 2 = manifest/config error
 
 import argparse
 import configparser
+import hashlib
 import json
 import re
 import shutil
@@ -24,6 +25,7 @@ import time
 import tomllib
 import uuid
 import xml.etree.ElementTree as ET
+from collections.abc import Callable
 from contextlib import contextmanager
 
 import crossplane
@@ -39,32 +41,32 @@ from ubcommon import (
     SCAN_LIMIT,
     Checks,
     ManifestError,
+    UrBackup,
     backup_time,
     cfg_patterns,
+    contains,
     derive_required,
     discover_clients,
     dump_patterns,
     dump_time,
     expand,
-    get_client_default_dirs,
     host_cfg,
     latest_per_prefix,
     load_manifest,
     log,
     materialize,
     ntfy,
-    open_server,
-    parse_default_dirs,
     pick_backup,
     plain_file,
     read_head,
     read_tail,
-    scan_for,
-    sha256,
 )
 
 # Limit between a backup and its newest dump when dump_max_age_days is unset.
 DEFAULT_DUMP_MAX_AGE_DAYS = 2
+
+# Images for the restore drill when the manifest does not name one.
+DEFAULT_IMAGES = {"postgres": "postgres:17", "mariadb": "mariadb:11"}
 
 # Expected when restoring into a fresh cluster: the superuser already exists, a
 # single-database dump lacks its roles, and --clean drops things not there yet.
@@ -94,48 +96,71 @@ def run_cmd(cmd, stdin=None):
         return subprocess.CompletedProcess(cmd, 127, "", f"{cmd[0]} CLI not found")
 
 
+def error_text(result, fallback):
+    """The error output of a finished command, shortened for reports."""
+    return result.stderr.strip()[:300] or fallback
+
+
+def attempt(check, *args):
+    """Call a check that returns (ok, detail); an exception is a failure."""
+    try:
+        return check(*args)
+    except DrillError as e:
+        return False, str(e)
+    except Exception as e:
+        return False, f"{type(e).__name__}: {e}"
+
+
 # ========================================================== content checks
 
-STRICT_CONF = {".json", ".toml", ".ini", ".cfg", ".yaml", ".yml", ".xml"}
+
+def parse_ini(text):
+    """Parse INI text; raises when it is invalid."""
+    configparser.ConfigParser(interpolation=None, strict=False).read_string(text)
+
+
+def parse_yaml(text):
+    """Parse every document in YAML text; raises when it is invalid."""
+    list(yaml.safe_load_all(text))
+
+
+# file extension -> function that raises when the text is invalid
+TEXT_PARSERS: dict[str, Callable[[str], object]] = {
+    ".json": json.loads,
+    ".toml": tomllib.loads,
+    ".ini": parse_ini,
+    ".cfg": parse_ini,
+    ".yaml": parse_yaml,
+    ".yml": parse_yaml,
+    ".xml": ET.fromstring,
+}
 
 
 def parse_config(f):
     """Parse a config file by extension; return an error or None. Files with
     other extensions are not parsed."""
-    if f.suffix.lower() not in STRICT_CONF:
+    parse = TEXT_PARSERS.get(f.suffix.lower())
+    if parse is None:
         return None
     try:
         raw = f.read_bytes()
-    except OSError as e:
-        return f"unreadable: {e}"
-    if b"\x00" in raw[:4096]:
-        return "looks binary (NUL byte in header)"
-    text = raw.decode("utf-8", errors="replace")
-    ext = f.suffix.lower()
-    try:
-        if ext == ".json":
-            json.loads(text)
-        elif ext == ".toml":
-            tomllib.loads(text)
-        elif ext in (".ini", ".cfg"):
-            cp = configparser.ConfigParser(interpolation=None, strict=False)
-            cp.read_string(text)
-        elif ext in (".yaml", ".yml"):
-            list(yaml.safe_load_all(text))
-        elif ext == ".xml":
-            ET.fromstring(text)
+        if b"\x00" in raw[:4096]:
+            return "looks binary (NUL byte in header)"
+        parse(raw.decode("utf-8", errors="replace"))
     except Exception as e:
         return f"{type(e).__name__}: {e}"
     return None
 
 
 def check_required(root, patterns, checks, group):
+    """Each `required` glob must match at least one file."""
     for pat in patterns:
         n = len(expand(root, [pat]))
         checks.add(group, f"required {pat}", n > 0, f"{n} file(s)")
 
 
 def check_flat(root, patterns, checks, group, max_age_days=None):
+    """`flat_files` must exist and not be empty; old files only warn."""
     if not patterns:
         log(f"[{group}] flat_files not configured or empty; skipping")
         return
@@ -189,6 +214,7 @@ CONFIG_PARSERS = {"configs": parse_config, "nginx_configs": parse_nginx}
 
 
 def check_configs(root, cfg, checks, group):
+    """Config files must exist, not be empty and have valid syntax."""
     for key, parse in CONFIG_PARSERS.items():
         label = key.replace("_", " ")
         patterns = cfg_patterns(cfg, key)
@@ -228,10 +254,11 @@ def select_dumps(root, cfg, kind, checks, group):
             f"no files matched {patterns}; use [] to disable",
         )
         return []
-    return latest_per_prefix(files, group, kind)[0]
+    return latest_per_prefix(files, group, kind)
 
 
 def check_dump_age(f, kind, backup, max_age_days, checks, group):
+    """Fail a dump that is much older than the backup it is in."""
     age = (backup_time(backup) - dump_time(f)) / 86400
     if age > max_age_days:
         checks.add(
@@ -248,7 +275,7 @@ def check_sql_text(f, trailer_ok):
     head and tail of the dump and says whether it was written to the end."""
     if f.stat().st_size == 0:
         return False, "dump is empty (0 bytes); did the dump command fail?"
-    if b"CREATE TABLE" not in scan_for(f, [b"CREATE TABLE"]):
+    if not contains(f, b"CREATE TABLE"):
         hint = ""
         if SCAN_LIMIT:
             hint = (
@@ -262,6 +289,7 @@ def check_sql_text(f, trailer_ok):
 
 
 def postgres_trailer_ok(head, tail):
+    """Whether pg_dump or pg_dumpall output is complete."""
     # pg_dumpall embeds complete pg_dump outputs, so it needs its own marker
     if b"PostgreSQL database cluster dump" in head:
         return b"PostgreSQL database cluster dump complete" in tail
@@ -269,6 +297,7 @@ def postgres_trailer_ok(head, tail):
 
 
 def sqlite_trailer_ok(_head, tail):
+    """Whether the output of sqlite3's .dump is complete."""
     return tail.rstrip().endswith(b"COMMIT;")
 
 
@@ -277,11 +306,11 @@ def check_pg_archive(f):
     with plain_file(f) as path:
         toc = run_cmd(["pg_restore", "--list", str(path)])
         if toc.returncode != 0:
-            return False, toc.stderr.strip()[:300] or "pg_restore --list failed"
+            return False, error_text(toc, "pg_restore --list failed")
         # the table of contents is at the start; read all data to spot truncation
         data = run_cmd(["pg_restore", "--file=/dev/null", str(path)])
         if data.returncode != 0:
-            return False, data.stderr.strip()[:300] or "pg_restore failed"
+            return False, error_text(data, "pg_restore failed")
     tables = sum(
         1
         for ln in toc.stdout.splitlines()
@@ -291,15 +320,17 @@ def check_pg_archive(f):
 
 
 def check_postgres(f):
+    """Check a Postgres dump, custom format or plain SQL."""
     if read_head(f, 5) == b"PGDMP":
         return check_pg_archive(f)
     return check_sql_text(f, postgres_trailer_ok)
 
 
 def check_mariadb(f):
+    """Check a MariaDB/MySQL text dump."""
     head = read_head(f)
     has_hdr = b"MariaDB dump" in head or b"MySQL dump" in head
-    has_tbl = b"CREATE TABLE" in scan_for(f, [b"CREATE TABLE"])
+    has_tbl = contains(f, b"CREATE TABLE")
     has_end = b"Dump completed" in read_tail(f)
     return (
         has_hdr and has_tbl and has_end,
@@ -321,6 +352,7 @@ def inspect_sqlite(path):
 
 
 def check_sqlite(f):
+    """Check a SQLite database file or text dump."""
     if read_head(f, 16).startswith(b"SQLite format 3"):
         with plain_file(f) as path:
             return inspect_sqlite(path)
@@ -335,18 +367,16 @@ DUMP_CHECKS = {
 
 
 def check_dumps(root, cfg, checks, group):
+    """Check the newest dump of every database."""
     max_age = cfg.get("dump_max_age_days") or DEFAULT_DUMP_MAX_AGE_DAYS
     for kind, check in DUMP_CHECKS.items():
         for f in select_dumps(root, cfg, kind, checks, group):
-            try:
-                ok, detail = check(f)
-            except Exception as e:
-                ok, detail = False, f"{type(e).__name__}: {e}"
-            checks.add(group, f"{kind} {f.name}", ok, detail)
+            checks.add(group, f"{kind} {f.name}", *attempt(check, f))
             check_dump_age(f, kind, root, max_age, checks, group)
 
 
 def verify_backup(root, cfg, checks):
+    """Run every configured check on one backup directory."""
     check_required(root, cfg_patterns(cfg, "required"), checks, "structure")
     check_flat(
         root,
@@ -362,45 +392,40 @@ def verify_backup(root, cfg, checks):
 # ------------------------------------- required list from server settings
 
 
-def apply_server_required(cfg, client, backup, srv):
+def apply_server_required(cfg, client, backup, api):
     """Replace cfg['required'] with globs derived from the client's server-side
-    'Default directories to backup'.  Falls back to the manifest on any
-    failure (API unavailable, empty default_dirs, undeliverable path)."""
-    if srv is None:
-        log(f"[structure] API unavailable; manifest required kept for {client}")
-        return
-    raw = get_client_default_dirs(srv, client)
-    if not raw:
-        log(
-            f"[structure] server default_dirs empty (client-managed?); "
-            f"manifest required kept for {client}"
-        )
-        return
-    entries = parse_default_dirs(raw)
+    'Default directories to backup'. The manifest's list is kept when the API is
+    unavailable, the setting is empty or nothing can be derived from it."""
+    entries = api.default_dirs(client) if api else []
     pats, errs = derive_required(backup, entries)
     for e in errs:
         log(f"[structure] default_dirs: {e}")
-    if not pats:
-        log(
-            f"[structure] no required globs derivable from default_dirs; "
-            f"manifest required kept for {client}"
-        )
+    if pats:
+        cfg["required"] = pats
+        log(f"[structure] required from server for {client}: {', '.join(pats)}")
         return
-    cfg["required"] = pats
-    log(
-        f"[structure] required: {len(pats)} entries from server default_dirs "
-        f"for {client}: {', '.join(pats)}"
-    )
+    if api is None:
+        reason = "API unavailable"
+    elif not entries:
+        reason = "server default_dirs empty (client-managed?)"
+    else:
+        reason = "no required globs derivable from default_dirs"
+    log(f"[structure] {reason}; manifest required kept for {client}")
 
 
 # ========================================================= restore drill
 
 
 def docker(*args, stdin=None):
-    return run_cmd(["docker", *args], stdin=stdin)
+    """Run a docker command; raise DrillError when it fails."""
+    r = run_cmd(["docker", *args], stdin=stdin)
+    if r.returncode != 0:
+        raise DrillError(error_text(r, f"docker {args[0]} exited {r.returncode}"))
+    return r
 
 
 def wait_cmd(cmd, timeout=120):
+    """Repeat a command until it succeeds; False when time runs out."""
     end = time.time() + timeout
     while time.time() < end:
         if run_cmd(cmd).returncode == 0:
@@ -414,19 +439,27 @@ def drill_container(kind, image, env, ready_cmd):
     """Run a throwaway, network-isolated database container and yield its name."""
     cname = f"ubverify-drill-{kind}-{uuid.uuid4().hex[:10]}"
     try:
-        r = docker(
-            "run", "-d", "--rm", "--network=none", "--name", cname, "-e", env, image
-        )
-        if r.returncode != 0:
-            raise DrillError(r.stderr.strip()[:300] or "docker run failed")
+        docker("run", "-d", "--rm", "--network=none", "--name", cname, "-e", env, image)
         if not wait_cmd(["docker", "exec", cname, *ready_cmd]):
             raise DrillError(f"{image} did not become ready in 120 s")
         yield cname
     finally:
-        docker("rm", "-f", "-v", cname)
+        run_cmd(["docker", "rm", "-f", "-v", cname])
+
+
+def image_for(cfg, kind):
+    """The container image to drill a dump kind with."""
+    return (cfg.get("images") or {}).get(kind) or DEFAULT_IMAGES[kind]
+
+
+def sha256(path):
+    """SHA-256 of a file as hex."""
+    with open(path, "rb") as fh:
+        return hashlib.file_digest(fh, "sha256").hexdigest()
 
 
 def drill_flat(root, cfg, checks, group, work):
+    """Copy flat files and configs, compare checksums and parse the copies."""
     pats = [p for k in ("flat_files", *CONFIG_PARSERS) for p in cfg_patterns(cfg, k)]
     if not pats:
         log(f"[{group}] no flat_files/configs configured; skipping file restore")
@@ -452,10 +485,8 @@ def drill_flat(root, cfg, checks, group, work):
 
 
 def query_count(*cmd):
-    r = docker("exec", *cmd)
-    if r.returncode != 0:
-        raise DrillError(f"count query failed: {r.stderr.strip()[:300]}")
-    return int(r.stdout.strip() or 0)
+    """Run a count query in a container and return the number."""
+    return int(docker("exec", *cmd).stdout.strip() or 0)
 
 
 def pg_restore_errors(stderr):
@@ -473,8 +504,6 @@ def count_pg_tables(cname):
     r = docker(
         "exec", *psql, "-c", "SELECT datname FROM pg_database WHERE NOT datistemplate"
     )
-    if r.returncode != 0:
-        raise DrillError(f"listing databases failed: {r.stderr.strip()[:300]}")
     return sum(
         query_count(
             *psql,
@@ -489,15 +518,14 @@ def count_pg_tables(cname):
 
 
 def drill_postgres(src, cfg, work):
-    img = (cfg.get("images") or {}).get("postgres") or "postgres:17"
+    """Restore a Postgres dump into a throwaway container and count tables."""
+    img = image_for(cfg, "postgres")
     mat = materialize(src, work)
     # The image's init phase runs a socket-only server, so wait for TCP.
     ready = ["pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
     with drill_container("pg", img, "POSTGRES_HOST_AUTH_METHOD=trust", ready) as cname:
         if read_head(mat, 5) == b"PGDMP":  # custom format
-            r = docker("exec", cname, "createdb", "-U", "postgres", "ubverify_drill")
-            if r.returncode != 0:
-                raise DrillError(r.stderr.strip()[:300])
+            docker("exec", cname, "createdb", "-U", "postgres", "ubverify_drill")
             restore = "pg_restore --no-owner --no-privileges -U postgres"
             restore += " -d ubverify_drill"
         else:  # plain SQL
@@ -505,24 +533,22 @@ def drill_postgres(src, cfg, work):
         with open(mat, "rb") as fh:
             r = docker("exec", "-i", cname, *restore.split(), stdin=fh)
         errors = pg_restore_errors(r.stderr)
-        if r.returncode != 0 or errors:
-            detail = "\n".join(errors[:5]) or r.stderr.strip()
-            raise DrillError(detail[:300] or f"restore exited {r.returncode}")
+        if errors:
+            raise DrillError("\n".join(errors[:5])[:300])
         n = count_pg_tables(cname)
     return n > 0, f"{n} table(s) after restore into {img}"
 
 
 def drill_mariadb(src, cfg, work):
-    img = (cfg.get("images") or {}).get("mariadb") or "mariadb:11"
+    """Restore a MariaDB dump into a throwaway container and count tables."""
+    img = image_for(cfg, "mariadb")
     mat = materialize(src, work)
     ready = ["healthcheck.sh", "--connect", "--innodb_initialized"]
     with drill_container(
         "my", img, "MARIADB_ALLOW_EMPTY_ROOT_PASSWORD=1", ready
     ) as cname:
         with open(mat, "rb") as fh:
-            r = docker("exec", "-i", cname, "mariadb", stdin=fh)
-        if r.returncode != 0:
-            raise DrillError(r.stderr.strip()[:300] or f"import exited {r.returncode}")
+            docker("exec", "-i", cname, "mariadb", stdin=fh)
         n = query_count(
             cname,
             "mariadb",
@@ -535,6 +561,7 @@ def drill_mariadb(src, cfg, work):
 
 
 def drill_sqlite(src, _cfg, work):
+    """Rebuild or copy a SQLite database and check its integrity."""
     mat = materialize(src, work)
     if read_head(mat, 16).startswith(b"SQLite format 3"):
         return inspect_sqlite(mat)
@@ -555,6 +582,7 @@ DUMP_DRILLS = {
 
 
 def run_drill(client, backup, cfg, checks, keep_workdir=False):
+    """Restore everything the manifest lists for one backup, then clean up."""
     work = DRILL_DIR / f"{client}-{backup.name}"
     work.mkdir(parents=True, exist_ok=True)
     try:
@@ -562,13 +590,8 @@ def run_drill(client, backup, cfg, checks, keep_workdir=False):
         drill_flat(backup, cfg, checks, "drill", work)
         for kind, drill in DUMP_DRILLS.items():
             for f in select_dumps(backup, cfg, kind, checks, "drill"):
-                try:
-                    ok, detail = drill(f, cfg, work)
-                except DrillError as e:
-                    ok, detail = False, str(e)
-                except Exception as e:
-                    ok, detail = False, f"{type(e).__name__}: {e}"
-                checks.add("drill", f"{kind} restore {f.name}", ok, detail)
+                result = attempt(drill, f, cfg, work)
+                checks.add("drill", f"{kind} restore {f.name}", *result)
     finally:
         if keep_workdir:
             log(f"keeping workdir {work}")
@@ -580,6 +603,7 @@ def run_drill(client, backup, cfg, checks, keep_workdir=False):
 
 
 def clients_from_args(args):
+    """The client given with --client, or all that have backups."""
     if args.client:
         return [args.client]
     cl = discover_clients()
@@ -619,26 +643,25 @@ def run_clients(args, mode, title, min_age, action):
             ntfy(
                 f"{title} FAILED: {client}",
                 f"Backup: {backup}\n{details}",
-                priority="high",
-                tags="rotating_light",
+                "high",
             )
         else:
             ntfy(
                 f"{title} OK: {client}",
                 f"Backup: {backup}\n{len(checks.items)} checks passed",
-                priority="low",
-                tags="white_check_mark",
             )
     log(f"done: {failed} client(s) with {mode} failures")
     return 1 if failed else 0
 
 
 def cmd_verify(args):
-    srv = open_server() if args.required_from_server else None
+    """verify: check the content of each client's backup."""
+    api = UrBackup.connect() if args.required_from_server else None
 
     def verify(client, backup, cfg, checks):
+        """Verify one backup, after settling its `required` list."""
         if args.required_from_server:
-            apply_server_required(cfg, client, backup, srv)
+            apply_server_required(cfg, client, backup, api)
         if cfg.get("required") is None:  # an explicit [] disables it on purpose
             checks.add(
                 "structure",
@@ -653,27 +676,32 @@ def cmd_verify(args):
 
 
 def cmd_drill(args):
+    """drill: restore each client's backup into scratch targets."""
+
     def drill(client, backup, cfg, checks):
+        """Drill one backup."""
         run_drill(client, backup, cfg, checks, args.keep_workdir)
 
     return run_clients(args, "drill", "Restore drill", args.min_age, drill)
 
 
 def cmd_print_config(args):
+    """print-config: show the effective manifest of each client."""
     manifest = load_manifest(args.manifest)
-    srv = open_server() if args.required_from_server else None
+    api = UrBackup.connect() if args.required_from_server else None
     for client in clients_from_args(args):
         cfg = host_cfg(manifest, client)
         if args.required_from_server:
             backup = pick_backup(client, "latest", 0)
             if backup:
-                apply_server_required(cfg, client, backup, srv)
+                apply_server_required(cfg, client, backup, api)
         print(f"# {client}")
         print(json.dumps(cfg, indent=2, sort_keys=True))
     return 0
 
 
 def main(argv=None):
+    """Parse the command line, run the command and return its exit status."""
     ap = argparse.ArgumentParser(prog="ubverify")
     ap.add_argument(
         "--manifest",
@@ -697,25 +725,21 @@ def main(argv=None):
         "'Default directories to backup' setting (env: REQUIRED_FROM_SERVER=1)",
     )
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("verify", help="validate latest backup contents")
-    d = sub.add_parser("drill", help="full restore drill into scratch targets")
-    d.add_argument("--keep-workdir", action="store_true")
-    sub.add_parser("print-config", help="show effective manifest for clients")
+    p = sub.add_parser("verify", help="validate latest backup contents")
+    p.set_defaults(run=cmd_verify)
+    p = sub.add_parser("drill", help="full restore drill into scratch targets")
+    p.add_argument("--keep-workdir", action="store_true")
+    p.set_defaults(run=cmd_drill)
+    p = sub.add_parser("print-config", help="show effective manifest for clients")
+    p.set_defaults(run=cmd_print_config)
     args = ap.parse_args(argv)
 
-    REPORT_DIR.mkdir(parents=True, exist_ok=True)
     try:
-        if args.cmd == "verify":
-            return cmd_verify(args)
-        if args.cmd == "drill":
-            return cmd_drill(args)
-        if args.cmd == "print-config":
-            return cmd_print_config(args)
+        return args.run(args)
     except ManifestError as e:
         log("manifest error:")
         log(str(e))
         return 2
-    return 0
 
 
 if __name__ == "__main__":

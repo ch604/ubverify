@@ -25,6 +25,7 @@ import threading
 import time
 
 import ubcommon as ub
+from ubcommon import log
 
 POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "300"))
 STALE_DAYS = int(os.environ.get("STALE_DAYS", "3"))
@@ -45,11 +46,8 @@ DRILL_KEYS = ("last_drill", "last_drill_attempt", "last_drill_failed")
 _state_lock = threading.Lock()
 
 
-def log(msg):
-    ub.log(msg)
-
-
 def load_state():
+    """The saved tracking state, or {} when there is none (or it is damaged)."""
     try:
         return json.loads(STATE_FILE.read_text())
     except FileNotFoundError, json.JSONDecodeError:
@@ -57,6 +55,7 @@ def load_state():
 
 
 def save_state(st):
+    """Replace the state file in one step, so that it is never half-written."""
     STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
     tmp = STATE_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps(st, indent=2, sort_keys=True))
@@ -73,6 +72,7 @@ def save_poll_state(state):
 
 
 def update_drill_state(**values):
+    """Change drill keys on disk without touching the poll loop's state."""
     with _state_lock:
         save_state({**load_state(), **values})
 
@@ -88,6 +88,7 @@ def format_size(size):
 
 
 def disk_free():
+    """Free space on the backup volume as text."""
     try:
         u = shutil.disk_usage(FREE_SPACE_PATH)
         return (
@@ -98,47 +99,17 @@ def disk_free():
         return f"disk info unavailable: {e}"
 
 
-def usage_by_name(srv):
-    """Per-client usage from whichever wrapper method is installed."""
-    for meth in ("get_usage_typed", "get_usage_stats", "get_usage"):
-        fn = getattr(srv, meth, None)
-        if fn is None:
-            continue
-        try:
-            entries = fn() or []
-        except Exception as e:
-            log(f"{meth} failed: {type(e).__name__}: {e}")
-            continue
-        out = {}
-        for entry in entries:
-            if isinstance(entry, dict):
-                name = entry.get("name")
-            else:
-                name = getattr(entry, "name", None)
-            if name:
-                out[name] = entry
-        return out
-    return {}
-
-
 def usage_summary(entry):
-    if entry is None:
+    """One client's storage usage as text."""
+    if not entry:
         return "usage: unavailable"
-
-    def get(attr, default="?"):
-        if isinstance(entry, dict):
-            return entry.get(attr, default)
-        return getattr(entry, attr, default)
-
-    parts = []
-    used = get("used")
-    if isinstance(used, (int, float)):
-        parts.append(f"Total used space {format_size(used)}")
-    for attr in ("files", "images"):
-        v = get(attr)
-        if isinstance(v, (int, float)) and v > 0:
-            parts.append(f"{format_size(int(v))} of {attr}")
-    return ", ".join(parts) if parts else "usage: fields unknown"
+    parts = [f"Total used space {format_size(entry.get('used', 0))}"]
+    parts += [
+        f"{format_size(entry[kind])} of {kind}"
+        for kind in ("files", "images")
+        if entry.get(kind)
+    ]
+    return ", ".join(parts)
 
 
 def run_ubverify(client, mode, *flags):
@@ -159,15 +130,6 @@ def run_ubverify(client, mode, *flags):
         return True, "ok"
     failed = [m.group(1) for ln in lines if (m := FAIL_LINE_RE.match(ln))]
     return False, "\n".join(failed[:8] or lines[-8:]) or f"exit {r.returncode}"
-
-
-def images_enabled(srv, client):
-    """False when UrBackup's 'Do not do image backups' (no_images) is truthy.
-    None when the setting cannot be read"""
-    s = ub.get_client_setting(srv, client, "no_images")
-    if s is None:
-        return None
-    return str(s).strip().lower() not in ("1", "true", "yes", "on")
 
 
 def backup_events(client, prev, image_state, usage):
@@ -231,21 +193,21 @@ def stale_events(client, image_state, state):
 
 
 def send_events(events):
+    """Publish (priority, title, body) events."""
     for priority, title, body in events:
-        tags = "rotating_light" if priority == "high" else "white_check_mark"
-        ub.ntfy(title, body, priority=priority, tags=tags)
+        ub.ntfy(title, body, priority)
         log(f"ntfy [{priority}] {title}")
 
 
-def poll_once(srv, state):
+def poll_once(api, state):
     """Check every client once, updating state. False when there is no status."""
-    status = srv.get_status()
+    status = api.clients()
     if status is None:
         log("urbackup API returned no status")
         return False
     first_run = "clients" not in state
     known = state.setdefault("clients", {})
-    usage = usage_by_name(srv)
+    usage = api.usage()
     events = []
 
     for client in status:
@@ -253,7 +215,7 @@ def poll_once(srv, state):
         if not name or name in ub.IGNORE_CLIENT_DIRS:
             continue
         if not first_run:
-            image_state = images_enabled(srv, name)
+            image_state = api.images_enabled(name)
             events += backup_events(client, known.get(name, {}), image_state, usage)
             events += stale_events(client, image_state, state)
         known[name] = {
@@ -274,6 +236,7 @@ _drill_running = False
 
 
 def drill_due(state):
+    """Whether the last successful drill is too long ago."""
     last = state.get("last_drill")
     if not last:
         return True
@@ -281,11 +244,13 @@ def drill_due(state):
 
 
 def drill_retry_blocked(state):
+    """Whether the last attempt is too recent to try again."""
     lf = state.get("last_drill_attempt")
     return bool(lf) and (time.time() - lf) < DRILL_RETRY_HOURS * 3600
 
 
 def run_monthly_drill():
+    """Drill every client and send one summary; skipped if already running."""
     global _drill_running
     with _drill_lock:
         if _drill_running:
@@ -305,16 +270,13 @@ def run_monthly_drill():
             ub.ntfy(
                 "Restore drill FAILED",
                 "\n".join(failures),
-                priority="high",
-                tags="rotating_light",
+                "high",
             )
         else:
             update_drill_state(last_drill_attempt=now, last_drill=now)
             ub.ntfy(
                 "Restore drill OK",
                 f"all {len(clients)} client(s) drilled; {disk_free()}",
-                priority="low",
-                tags="white_check_mark",
             )
         log(f"monthly drill finished: {len(failures)} failure(s) of {len(clients)}")
     finally:
@@ -326,6 +288,7 @@ def run_monthly_drill():
 
 
 def main():
+    """Poll forever: verify new backups, alert, and start due drills."""
     ub.STATE_DIR.mkdir(parents=True, exist_ok=True)
     api_down_since = None
     api_alerted = False
@@ -334,24 +297,23 @@ def main():
         f"drill={'on' if DRILL_ENABLE else 'off'}"
     )
     while True:
-        srv = ub.open_server()
+        api = ub.UrBackup.connect()
         state = load_state()
-        if srv is None:
+        if api is None:
             if api_down_since is None:
                 api_down_since = time.time()
             if not api_alerted and time.time() - api_down_since > 6 * 3600:
                 ub.ntfy(
                     "UrBackup API unreachable",
                     f"cannot reach {ub.URBACKUP_API} for over 6 hours",
-                    priority="high",
-                    tags="rotating_light",
+                    "high",
                 )
                 api_alerted = True
         else:
             api_down_since = None
             api_alerted = False
             try:
-                if poll_once(srv, state):
+                if poll_once(api, state):
                     save_poll_state(state)
             except Exception as e:
                 log(f"poll error: {type(e).__name__}: {e}")

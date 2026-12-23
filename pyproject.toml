@@ -7,7 +7,11 @@ indent-width = 4
 target-version = "py315"
 
 [tool.ruff.lint]
-ignore = ["BLE001"]
+ignore = ["BLE001", "D107"]
+extend-select = ["D1"]  # every module, class and function has a docstring
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["D1"]
 
 [tool.ruff.format]
 quote-style = "double"

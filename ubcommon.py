@@ -6,8 +6,8 @@ validation, backup/dump discovery helpers, the Checks result model, and the
 UrBackup API client used to read per-client settings.
 """
 
+import base64
 import gzip
-import hashlib
 import json
 import os
 import re
@@ -20,6 +20,8 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
+
+from urbackup_api import urbackup_server
 
 BASE_DIR = Path(__file__).resolve().parent  # dir containing ubverify.py
 
@@ -54,6 +56,7 @@ DEFAULT_DUMP_TS_PATTERN = (
 
 
 def _compile_pattern(raw, env_name, required_groups=()):
+    """Compile a regex from the environment, exiting with a clear message."""
     try:
         rx = re.compile(raw)
     except re.error as e:
@@ -82,28 +85,30 @@ IGNORE_CLIENT_DIRS.update(x.strip() for x in _IGNORE_ENV.split(",") if x.strip()
 
 
 def log(msg):
+    """Print a timestamped line."""
     print(time.strftime("[%Y-%m-%d %H:%M:%S]"), msg, flush=True)
 
 
-def ntfy(title, body, priority="default", tags=""):
+def ntfy(title, body, priority="low"):
+    """Publish a notification; failures are logged, never raised."""
     topic = os.environ.get("NTFY_TOPIC", "")
-    if not topic or priority == "skip":
+    if not topic:
         return
+    if not title.isascii():  # HTTP headers are ASCII; ntfy decodes RFC 2047
+        title = f"=?UTF-8?B?{base64.b64encode(title.encode()).decode()}?="
+    headers = {
+        "Title": title,
+        "Priority": priority,
+        "Tags": "rotating_light" if priority == "high" else "white_check_mark",
+        "Content-Type": "text/plain; charset=utf-8",
+    }
+    token = os.environ.get("NTFY_TOKEN", "")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     base = os.environ.get("NTFY_URL", "https://ntfy.sh").rstrip("/")
     req = urllib.request.Request(
-        f"{base}/{topic}",
-        data=body.encode("utf-8"),
-        method="POST",
-        headers={
-            "Title": title,
-            "Priority": priority,
-            "Tags": tags,
-            "Content-Type": "text/plain; charset=utf-8",
-        },
+        f"{base}/{topic}", data=body.encode(), method="POST", headers=headers
     )
-    tok = os.environ.get("NTFY_TOKEN", "")
-    if tok:
-        req.add_header("Authorization", f"Bearer {tok}")
     try:
         with urllib.request.urlopen(req, timeout=20) as r:
             r.read()
@@ -124,20 +129,19 @@ SECTION_KEYS = {
     "dumps",
     "images",
 }
+GLOB_KEYS = ("required", "flat_files", "configs", "nginx_configs")
 AGE_KEYS = ("max_age_days", "dump_max_age_days")
 DUMP_KINDS = {"postgres", "mariadb", "sqlite"}
 IMAGE_KEYS = {"postgres", "mariadb"}
 
 
 class ManifestError(Exception):
-    pass
+    """The manifest is missing or invalid; the message lists every problem."""
 
 
 def pattern_errors(pat):
+    """Reasons why a glob is not allowed; empty when it is fine."""
     errs = []
-    if not isinstance(pat, str):
-        errs.append(f"pattern {pat!r} must be a string")
-        return errs
     if pat == "" or pat != pat.strip():
         errs.append(f"pattern {pat!r} is empty or has surrounding whitespace")
     if pat.startswith(("/", "\\")):
@@ -162,80 +166,59 @@ def pattern_errors(pat):
     return errs
 
 
-def validate_section(cfg, label, errs):
-    for k in cfg:
-        if k not in SECTION_KEYS:
-            errs.append(
-                f"{label}: unknown key '{k}' (expected one of {sorted(SECTION_KEYS)})"
-            )
+def glob_list_errors(value):
+    """Problems with a manifest value that must be a list of globs."""
+    if not isinstance(value, list) or not all(isinstance(p, str) for p in value):
+        return ['must be a JSON array of strings, e.g. ["opt/**/*"]; use [] to disable']
+    return [e for p in value for e in pattern_errors(p)]
+
+
+def object_errors(cfg, key, allowed, value_errors):
+    """Problems with a manifest object whose keys are limited to `allowed`."""
+    value = cfg.get(key)
+    if value is None:
+        return []
+    if not isinstance(value, dict):
+        return [f"{key}: must be an object keyed by {sorted(allowed)}"]
+    errs = []
+    for k, v in value.items():
+        if k not in allowed:
+            errs.append(f"{key}.{k}: unknown key (expected {sorted(allowed)})")
+        else:
+            errs += [f"{key}.{k}: {e}" for e in value_errors(v)]
+    return errs
+
+
+def image_errors(value):
+    """Problems with a container image name."""
+    if isinstance(value, str) and value.strip():
+        return []
+    return ["must be a non-empty image name string"]
+
+
+def section_errors(cfg):
+    """All problems in one manifest section (defaults, or a merged host)."""
+    errs = [
+        f"{k}: unknown key (expected one of {sorted(SECTION_KEYS)})"
+        for k in cfg
+        if k not in SECTION_KEYS
+    ]
     for key in AGE_KEYS:
         age = cfg.get(key)
         if age is not None and (
             not isinstance(age, (int, float)) or isinstance(age, bool) or age <= 0
         ):
-            errs.append(f"{label}: {key} must be a positive number")
-
-    for key in ("required", "flat_files", "configs", "nginx_configs"):
-        v = cfg.get(key)
-        if v is None:
-            continue
-        if not isinstance(v, list) or not all(isinstance(p, str) for p in v):
-            errs.append(
-                f'{label}: {key} must be a JSON array of strings, e.g. ["opt/**/*"]'
-            )
-            continue
-        for p in v:
-            for e in pattern_errors(p):
-                errs.append(f"{label}: {key}: {e}")
-
-    dumps = cfg.get("dumps")
-    if dumps is not None:
-        if not isinstance(dumps, dict):
-            errs.append(
-                f"{label}: dumps must be an object keyed by {sorted(DUMP_KINDS)}"
-            )
-        else:
-            for kind, globs in dumps.items():
-                if kind not in DUMP_KINDS:
-                    errs.append(
-                        f"{label}: dumps.{kind}: unknown dump kind "
-                        f"(expected {sorted(DUMP_KINDS)})"
-                    )
-                    continue
-                if (
-                    globs is None
-                    or not isinstance(globs, list)
-                    or not all(isinstance(p, str) for p in globs)
-                ):
-                    errs.append(
-                        f"{label}: dumps.{kind} must be a JSON array "
-                        f"of strings; use [] to disable"
-                    )
-                    continue
-                for p in globs:
-                    for e in pattern_errors(p):
-                        errs.append(f"{label}: dumps.{kind}: {e}")
-
-    images = cfg.get("images")
-    if images is not None:
-        if not isinstance(images, dict):
-            errs.append(
-                f"{label}: images must be an object keyed by {sorted(IMAGE_KEYS)}"
-            )
-        else:
-            for kind, img in images.items():
-                if kind not in IMAGE_KEYS:
-                    errs.append(
-                        f"{label}: images.{kind}: unknown key "
-                        f"(expected {sorted(IMAGE_KEYS)})"
-                    )
-                elif not isinstance(img, str) or not img.strip():
-                    errs.append(
-                        f"{label}: images.{kind} must be a non-empty image name string"
-                    )
+            errs.append(f"{key}: must be a positive number")
+    for key in GLOB_KEYS:
+        if cfg.get(key) is not None:
+            errs += [f"{key}: {e}" for e in glob_list_errors(cfg[key])]
+    errs += object_errors(cfg, "dumps", DUMP_KINDS, glob_list_errors)
+    errs += object_errors(cfg, "images", IMAGE_KEYS, image_errors)
+    return errs
 
 
 def deep_merge(base, override):
+    """Merge override into base: objects per key, arrays and scalars replace."""
     out = dict(base)
     for k, v in override.items():
         if isinstance(v, dict) and isinstance(out.get(k), dict):
@@ -245,90 +228,73 @@ def deep_merge(base, override):
     return out
 
 
-def load_manifest_file(path):
-    p = Path(path)
+def read_json_object(path):
+    """Read a manifest file that must contain a JSON object."""
     try:
-        return json.loads(p.read_text())
+        text = path.read_text()
+        if not text:  # the image ships an empty placeholder
+            raise ManifestError(f"manifest not found (empty file): {path}")
+        data = json.loads(text)
     except FileNotFoundError:
-        raise ManifestError(f"manifest not found: {p}")
+        raise ManifestError(f"manifest not found: {path}")
     except json.JSONDecodeError as e:
-        raise ManifestError(f"manifest {p} is not valid JSON: {e}")
+        raise ManifestError(f"manifest {path} is not valid JSON: {e}")
+    if not isinstance(data, dict):
+        raise ManifestError(f"manifest {path} must contain a JSON object")
+    return data
 
 
 def load_manifest(path):
     """Load the manifest file (defaults+hosts) or a directory of per-host files."""
-    p = Path(path)
-    if p.is_file() and p.stat().st_size == 0:
-        raise ManifestError(f"manifest not found (empty file): {p}")
-    if p.is_dir():
-        dfl = {}
-        dp = p / "defaults.json"
-        if dp.exists():
-            dfl = load_manifest_file(dp)
-            if not isinstance(dfl, dict):
-                raise ManifestError(f"{dp} must contain a JSON object")
-        errs = []
-        validate_section(dfl, "defaults.json", errs)
-        hosts = {}
-        for hf in sorted(p.glob("*.json")):
-            if hf.name == "defaults.json":
-                continue
-            section = load_manifest_file(hf)
-            if not isinstance(section, dict):
-                raise ManifestError(f"{hf} must contain a JSON object")
-            hosts[hf.stem] = section
-        if errs:
-            raise ManifestError("\n".join(errs))
-        return {"defaults": dfl, "hosts": hosts}
+    path = Path(path)
+    if path.is_dir():
+        hosts = {f.stem: read_json_object(f) for f in sorted(path.glob("*.json"))}
+        if not hosts:
+            raise ManifestError(f"no .json files in manifest directory: {path}")
+        data = {"defaults": hosts.pop("defaults", {}), "hosts": hosts}
+    else:
+        data = read_json_object(path)
 
-    data = load_manifest_file(p)
-    if not isinstance(data, dict):
-        raise ManifestError(f"manifest {p} must contain a JSON object")
-    for k in data:
-        if k not in MANIFEST_TOP_KEYS:
-            raise ManifestError(
-                f"manifest {p}: unknown top-level key '{k}' "
-                f"(expected {sorted(MANIFEST_TOP_KEYS)})"
-            )
-    errs = []
-    dfl = data.get("defaults") or {}
-    if not isinstance(dfl, dict):
-        raise ManifestError(f"manifest {p}: 'defaults' must be an object")
-    validate_section(dfl, "defaults", errs)
-    hosts = data.get("hosts") or {}
-    if not isinstance(hosts, dict):
-        raise ManifestError(f"manifest {p}: 'hosts' must be an object")
-    for hname, section in hosts.items():
-        if not isinstance(section, dict):
-            errs.append(f"hosts.{hname} must be an object")
+    errs = [
+        f"{k}: unknown top-level key (expected {sorted(MANIFEST_TOP_KEYS)})"
+        for k in data
+        if k not in MANIFEST_TOP_KEYS
+    ]
+    defaults, hosts = data.get("defaults") or {}, data.get("hosts") or {}
+    if isinstance(defaults, dict):
+        errs += [f"defaults.{e}" for e in section_errors(defaults)]
+    else:
+        errs.append("defaults: must be an object")
+    if isinstance(hosts, dict):
+        errs += [
+            f"hosts.{name}: must be an object"
+            for name, section in hosts.items()
+            if not isinstance(section, dict)
+        ]
+    else:
+        errs.append("hosts: must be an object")
     if errs:
-        raise ManifestError("\n".join(errs))
-    return {"defaults": dfl, "hosts": hosts}
+        raise ManifestError(f"errors in {path}:\n" + "\n".join(errs))
+    return {"defaults": defaults, "hosts": hosts}
 
 
 def host_cfg(manifest, client):
-    """Merge + validate the effective config for one client."""
-    errs = []
-    merged = deep_merge(
-        manifest.get("defaults", {}), manifest.get("hosts", {}).get(client, {})
-    )
-    src = (
-        f"defaults+hosts.{client}"
-        if client in manifest.get("hosts", {})
-        else "defaults"
-    )
-    validate_section(merged, src, errs)
+    """Merge and validate the effective config for one client."""
+    merged = deep_merge(manifest["defaults"], manifest["hosts"].get(client, {}))
+    errs = section_errors(merged)
     if errs:
         raise ManifestError(f"errors for client '{client}':\n" + "\n".join(errs))
     return merged
 
 
 def cfg_patterns(cfg, key):
+    """The configured globs for a top-level key, or []."""
     v = cfg.get(key)
     return list(v) if v else []
 
 
 def dump_patterns(cfg, kind):
+    """The configured globs for one dump kind, or []."""
     v = (cfg.get("dumps") or {}).get(kind)
     return list(v) if v else []
 
@@ -337,6 +303,7 @@ def dump_patterns(cfg, kind):
 
 
 def is_client_dir(p):
+    """Whether a directory under BACKUP_ROOT belongs to a client."""
     return (
         p.is_dir()
         and not p.is_symlink()
@@ -346,10 +313,12 @@ def is_client_dir(p):
 
 
 def discover_clients():
+    """Names of all clients with a directory under BACKUP_ROOT."""
     return sorted(p.name for p in BACKUP_ROOT.iterdir() if is_client_dir(p))
 
 
 def backups_for(client):
+    """A client's backup directories, oldest first."""
     d = BACKUP_ROOT / client
     if not d.is_dir():
         return []
@@ -364,27 +333,27 @@ def backups_for(client):
 
 
 def pick_backup(client, mode="latest", min_age_min=MIN_AGE_MIN):
-    bl = backups_for(client)
-    if not bl:
+    """The oldest or latest backup, or None. Latest prefers backups untouched for
+    min_age_min minutes, so that a running backup is not checked."""
+    backups = backups_for(client)
+    if not backups:
         return None
     if mode == "oldest":
-        return bl[0]
-    limit = min_age_min * 60
-    settled = [b for b in bl if time.time() - b.stat().st_mtime >= limit]
-    return (settled or bl)[-1]
+        return backups[0]
+    cutoff = time.time() - min_age_min * 60
+    settled = [b for b in backups if b.stat().st_mtime <= cutoff]
+    return (settled or backups)[-1]
 
 
 def expand(root, patterns):
-    seen, out = set(), []
+    """All files under root matching any of the globs, sorted."""
+    found = set()
     for pat in patterns:
         matches = list(root.glob(pat))
         if not matches:
             log(f"note: pattern {pat!r} matched nothing under {root}")
-        for p in matches:
-            if p.is_file() and p not in seen:
-                seen.add(p)
-                out.append(p)
-    return sorted(out)
+        found.update(p for p in matches if p.is_file())
+    return sorted(found)
 
 
 # Everything a truncated or corrupt (gzip) file can raise while being read.
@@ -392,6 +361,7 @@ READ_ERRORS = (OSError, EOFError, zlib.error)
 
 
 def is_gzip(path):
+    """Whether a file has the gzip signature, whatever its name."""
     try:
         with open(path, "rb") as fh:
             return fh.read(2) == b"\x1f\x8b"
@@ -400,10 +370,12 @@ def is_gzip(path):
 
 
 def open_maybe_gz(path):
+    """Open a file for reading, decompressing it if it is gzip."""
     return gzip.open(path, "rb") if is_gzip(path) else open(path, "rb")
 
 
 def read_head(path, n=8192):
+    """The first n (decompressed) bytes, or nothing if unreadable."""
     try:
         with open_maybe_gz(path) as fh:
             return fh.read(n)
@@ -412,45 +384,31 @@ def read_head(path, n=8192):
 
 
 def read_tail(path, n=4096):
+    """The last n (decompressed) bytes, or nothing if any part is unreadable."""
     try:
         buf = b""
         with open_maybe_gz(path) as fh:
-            while True:
-                chunk = fh.read(1 << 20)
-                if not chunk:
-                    break
+            while chunk := fh.read(1 << 20):
                 buf = (buf + chunk)[-n:]
         return buf
     except READ_ERRORS:
         return b""
 
 
-def scan_for(path, needles, limit=None):
-    if limit is None:
-        limit = SCAN_LIMIT
-    found, tail, total = set(), b"", 0
+def contains(path, needle):
+    """Whether needle occurs in the first SCAN_LIMIT (decompressed) bytes."""
+    tail, total = b"", 0
     try:
         with open_maybe_gz(path) as fh:
-            while (limit == 0 or total < limit) and len(found) < len(needles):
-                chunk = fh.read(1 << 20)
-                if not chunk:
-                    break
-                buf = tail + chunk
-                for n in needles:
-                    if n in buf:
-                        found.add(n)
-                tail, total = buf[-64:], total + len(chunk)
+            while (SCAN_LIMIT == 0 or total < SCAN_LIMIT) and (
+                chunk := fh.read(1 << 20)
+            ):
+                if needle in tail + chunk:
+                    return True
+                tail, total = chunk[-len(needle) :], total + len(chunk)
     except READ_ERRORS:
         pass
-    return found
-
-
-def sha256(path):
-    h = hashlib.sha256()
-    with open(path, "rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
+    return False
 
 
 def materialize(src, work):
@@ -487,17 +445,11 @@ def dump_name_parts(path):
     """('docmost-db', '2026-12-21T19:59:55+00:00') from
     'docmost-db.2026-12-21T19:59:55+00:00.psql.gz'. Unparseable -> (name, '').
     The timestamp pattern is configurable via DUMP_TS_PATTERN (see top)."""
-    name, low, stripped = path.name, path.name.lower(), True
-    while stripped:
-        stripped = False
-        for ext in DUMP_EXTS:
-            if low.endswith(ext):
-                name, low, stripped = name[: -len(ext)], low[: -len(ext)], True
-                break
-    m = DUMP_TS_RE.match(name)
-    if m:
-        return m.group("prefix"), m.group("ts")
-    return name, ""
+    name = Path(path.name)
+    while name.suffix.lower() in DUMP_EXTS:
+        name = Path(name.stem)
+    m = DUMP_TS_RE.match(name.name)
+    return (m.group("prefix"), m.group("ts")) if m else (name.name, "")
 
 
 def dump_time(path):
@@ -518,37 +470,33 @@ def backup_time(backup):
 
 
 def latest_per_prefix(files, group, kind):
-    """Keep the newest file per database; return (latest, skipped)."""
+    """The newest file per database; the others are only mentioned in the log."""
     groups = {}
     for f in files:
         prefix, ts = dump_name_parts(f)
         groups.setdefault(prefix, []).append((ts, f.stat().st_mtime, f))
-    latest, skipped = [], []
-    for prefix in sorted(groups):
-        ordered = [
-            f
-            for _, _, f in sorted(groups[prefix], key=lambda t: (t[0], t[1], t[2].name))
-        ]
-        latest.append(ordered[-1])
-        skipped.extend(ordered[:-1])
+    latest = [max(groups[prefix])[-1] for prefix in sorted(groups)]
+    skipped = [f.name for f in files if f not in latest]
     if skipped:
         log(
             f"[{group}] {kind}: checking latest dump per database, skipping "
-            f"{len(skipped)} older dump(s): "
-            + ", ".join(p.name for p in skipped[:5])
+            f"{len(skipped)} older dump(s): {', '.join(skipped[:5])}"
             + (" ..." if len(skipped) > 5 else "")
         )
-    return latest, skipped
+    return latest
 
 
 # ============================================================ checks model
 
 
 class Checks:
+    """Collects the results of one run for logging, ntfy and JUnit."""
+
     def __init__(self):
         self.items = []
 
     def add(self, group, name, ok, detail="", warn=False):
+        """Record and log one result; a failed check with warn=True only warns."""
         status = "pass" if ok else ("warn" if warn else "fail")
         self.items.append(
             {"group": group, "name": name, "status": status, "detail": str(detail)}
@@ -557,9 +505,11 @@ class Checks:
         return ok
 
     def failures(self):
+        """The failed results, without warnings."""
         return [c for c in self.items if c["status"] == "fail"]
 
     def junit(self, path, suite="ubverify"):
+        """Write the results as a JUnit XML report."""
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
         root = ET.Element(
@@ -588,65 +538,75 @@ class Checks:
         ET.ElementTree(root).write(str(p), encoding="utf-8", xml_declaration=True)
 
 
-# ================================================= UrBackup API settings
+# ========================================================== UrBackup API
 
 
-def open_server():
-    """Return a logged-in urbackup_server, or None when unavailable."""
-    try:
-        from urbackup_api import urbackup_server
-    except ImportError:
-        log("python package 'urbackup_api' is not installed; API disabled")
+class UrBackup:
+    """A logged-in UrBackup API session: the only place that talks to the server.
+
+    Settings are read once per client and session. A setting or usage that cannot
+    be read is logged and reported as missing; it never raises.
+    """
+
+    def __init__(self, server):
+        self._server = server
+        self._settings = {}
+
+    @classmethod
+    def connect(cls):
+        """Log in with the URBACKUP_* settings; None when that is not possible."""
+        try:
+            server = urbackup_server(URBACKUP_API, URBACKUP_USER, URBACKUP_PASS)
+            if server.login():
+                return cls(server)
+            log("urbackup API login failed")
+        except Exception as e:
+            log(f"urbackup API error: {type(e).__name__}: {e}")
         return None
-    try:
-        srv = urbackup_server(URBACKUP_API, URBACKUP_USER, URBACKUP_PASS)
-        if srv.login():
-            return srv
-        log("urbackup API login failed")
-    except Exception as e:
-        log(f"urbackup API error: {type(e).__name__}: {e}")
-    return None
 
+    def clients(self):
+        """Status of every client as a list of dicts, or None without an answer."""
+        return self._server.get_status()
 
-def get_client_setting(srv, client, setting: str):
-    fn = getattr(srv, "get_client_settings", None)
-    if fn is None:
-        return None
-    try:
-        st = fn(client)
-    except Exception as e:
-        log(f"get_client_settings({client}) failed: {type(e).__name__}: {e}")
-        return None
-    if not st:
-        return None
-    raw = st.get(setting) if isinstance(st, dict) else getattr(st, setting, None)
-    if isinstance(raw, dict) and "value" in raw:
-        return raw["value"]
-    return raw
+    def usage(self):
+        """Storage usage dicts (used, files and images in bytes) by client name."""
+        try:
+            return {u["name"]: u for u in self._server.get_usage() or []}
+        except Exception as e:
+            log(f"reading usage failed: {type(e).__name__}: {e}")
+            return {}
 
+    def setting(self, client, name):
+        """One effective client setting, or None when it is unset or unreadable."""
+        if client not in self._settings:
+            try:
+                settings = self._server.get_client_settings(client)
+            except Exception as e:
+                log(f"reading settings of {client} failed: {type(e).__name__}: {e}")
+                settings = None
+            self._settings[client] = settings or {}
+        value = self._settings[client].get(name)
+        if isinstance(value, dict) and "value" in value:
+            return value["value"]
+        return value
 
-def get_client_default_dirs(srv, client):
-    """The client's effective 'Default directories to backup' string, or None."""
-    st = get_client_setting(srv, client, "default_dirs")
-    if isinstance(st, str) and st.strip():
-        return st
-    return None
+    def images_enabled(self, client):
+        """Whether the client makes image backups; None when that is unknown."""
+        no_images = self.setting(client, "no_images")
+        if no_images is None:
+            return None
+        return str(no_images).strip().lower() not in ("1", "true", "yes", "on")
+
+    def default_dirs(self, client):
+        """The paths in 'Default directories to backup', or []."""
+        return parse_default_dirs(self.setting(client, "default_dirs"))
 
 
 def parse_default_dirs(value):
     """'/etc/;/home/db-backups/;C:\\foo|foo' -> ['/etc/', '/home/db-backups/',
     'C:\\foo'].  Entries may carry a '|name' suffix, which is stripped."""
-    if not value:
-        return []
-    items = value if isinstance(value, list) else str(value).split(";")
-    out = []
-    for it in items:
-        it = str(it).strip()
-        if "|" in it:
-            it = it.rsplit("|", 1)[0].strip()
-        if it:
-            out.append(it)
-    return out
+    items = (item.rsplit("|", 1)[0].strip() for item in (value or "").split(";"))
+    return [item for item in items if item]
 
 
 def derive_required(root, entries):
@@ -685,28 +645,26 @@ def derive_required(root, entries):
             errs.append(f"{raw!r}: '..' not allowed; skipped")
             continue
         leaf = rel.rsplit("/", 1)[-1]
-        if (root / rel).is_file():
-            pat, note = rel, None
-        elif (root / rel).is_dir():
-            pat, note = f"{rel}/**/*", None
-        elif (root / leaf).is_file():
-            pat = leaf
-            note = f"{raw!r} stored as '{leaf}' (parent not in backup)"
-        elif (root / leaf).is_dir():
-            pat = f"{leaf}/**/*"
-            note = f"{raw!r} stored as '{leaf}/**/*' (parent not in backup)"
+        for path in (rel, leaf):
+            if (root / path).exists():
+                pat = f"{path}/**/*" if (root / path).is_dir() else path
+                break
         else:
-            pat = f"{rel}/**/*"
-            note = (
-                f"{raw!r} found neither as '{rel}' nor '{leaf}' under "
-                f"{root}; pattern kept and will fail the structure check"
-            )
+            path, pat = None, f"{rel}/**/*"
         bad = pattern_errors(pat)
         if bad:
             errs.extend(f"{raw!r}: {e}" for e in bad)
             continue
-        if note:
-            log(f"[required-from-server] {note}")
+        if path is None:
+            log(
+                f"[required-from-server] {raw!r} found neither as '{rel}' nor "
+                f"'{leaf}' under {root}; the structure check will fail"
+            )
+        elif path != rel:
+            log(
+                f"[required-from-server] {raw!r} stored as '{pat}' "
+                f"(parent not in backup)"
+            )
         if pat not in pats:
             pats.append(pat)
     return pats, errs

@@ -35,6 +35,13 @@ def details(checks):
     return " | ".join(c["detail"] for c in checks.failures())
 
 
+def server_dirs(monkeypatch, default_dirs):
+    """Make the API report these default directories for every client."""
+    api = uv.UrBackup(None)
+    monkeypatch.setattr(api, "setting", lambda *_: default_dirs)
+    monkeypatch.setattr(uv.UrBackup, "connect", lambda: api)
+
+
 def sqlite_bytes(tmp_path):
     path = tmp_path / "source.db"
     con = sqlite3.connect(path)
@@ -164,7 +171,7 @@ def test_sample_manifests_are_valid(sample):
 
 def test_manifest_rejects_bad_dump_age():
     with pytest.raises(ub.ManifestError):
-        ub.host_cfg({"defaults": {"dump_max_age_days": 0}}, "host")
+        ub.host_cfg({"defaults": {"dump_max_age_days": 0}, "hosts": {}}, "host")
 
 
 def test_sqlite_drill_rebuilds_text_dump(backup):
@@ -195,8 +202,7 @@ def test_required_from_server(
 ):
     (backup / "dumps/file").write_text("x")
     monkeypatch.setattr(uv, "REQUIRED_FROM_SERVER", True)
-    monkeypatch.setattr(uv, "open_server", object)
-    monkeypatch.setattr(uv, "get_client_default_dirs", lambda *_: default_dirs)
+    server_dirs(monkeypatch, default_dirs)
     results = []
     monkeypatch.setattr(
         uv.Checks, "junit", lambda self, *_, **__: results.extend(self.items)
@@ -212,7 +218,7 @@ def test_required_from_server(
 
 def test_flag_overrides_environment(backup, tmp_path, monkeypatch):
     monkeypatch.setattr(uv, "REQUIRED_FROM_SERVER", True)
-    monkeypatch.setattr(uv, "open_server", lambda: pytest.fail("API was used"))
+    monkeypatch.setattr(uv.UrBackup, "connect", lambda: pytest.fail("API was used"))
     path = tmp_path / "m.json"
     path.write_text("{}")
     args = ["--manifest", str(path), "--no-required-from-server", "verify"]

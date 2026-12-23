@@ -8,18 +8,20 @@ import ubnotify as un
 
 
 class Server:
+    """An UrBackup API session with a single client."""
+
     def __init__(self, no_images=False, **status):
         self.no_images = no_images
         self.status = {"name": "host", "file_ok": True, "image_ok": True, **status}
 
-    def get_status(self):
+    def clients(self):
         return [self.status]
 
-    def get_usage(self):
-        return []
+    def usage(self):
+        return {}
 
-    def get_client_settings(self, _client):
-        return None if self.no_images is None else {"no_images": self.no_images}
+    def images_enabled(self, _client):
+        return None if self.no_images is None else not self.no_images
 
 
 @pytest.fixture
