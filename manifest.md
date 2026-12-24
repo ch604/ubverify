@@ -112,6 +112,18 @@ A file matched by a dump glob that does not meet its check **fails**, so keep ea
 limited to files of that kind. Files ending in `.gz` are decompressed transparently for
 every check and for the drill.
 
+### Dumps by glob
+
+List the matching patten for all databases in a given folder or folders:
+
+```json
+"dumps": {
+  "postgres": ["db-backups/*.psql"],
+  "mariadb": ["db-backups/*.sql", "more-db-backups/*.sql.gz"],
+  "sqlite": ["db-backups/*.sqlite"]
+}
+```
+
 ### Dumps by name
 
 List databases by name to choose exactly which ones are checked and drilled, and with
@@ -156,10 +168,30 @@ which image:
 - For `test_image`, use the major version the database runs on, or a newer one. A dump
   from a newer version may not restore into an older one.
 
-Names and globs can be combined. The globs then cover only the files that do not belong
+**Names and globs can be combined.** The globs then cover only the files that do not belong
 to a named database, so you can list just the databases that need their own image. Old
 dumps matched by a glob are still checked, and fail once they are older than
-`dump_max_age_days`.
+`dump_max_age_days`:
+
+```json
+"dumps": {
+  "postgres": ["pgdumps/**/*.psql"],
+  "mariadb": [],
+  "path": "db-backups",
+  "immich-db": {
+    "type": "postgres",
+    "test_image": "ghcr.io/immich-app/postgres:19-vectorchord1.5.0"
+  },
+  "wiki": {
+    "type": "mariadb",
+    "prefix": "wiki-db"
+  },
+  "sonarr": {
+    "type": "sqlite",
+    "prefix": "_opt_sonarr_config_sonarr_db"
+  }
+}
+```
 
 ### nginx configs
 
