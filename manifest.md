@@ -132,7 +132,7 @@ which image:
   },
   "sonarr": {
     "type": "sqlite",
-    "prefix": "_opt_sonarr_sonarr_db"
+    "prefix": "_opt_sonarr_config_sonarr_db"
   }
 }
 ```
