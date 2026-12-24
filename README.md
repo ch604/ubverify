@@ -492,6 +492,15 @@ The container schedules itself; nothing external is required.
   - The last dumps failed and were removed, or the database is dumped less often than
     `dump_max_age_days`. Look for errors in the client's backup log in UrBackup.
 
+- Edits to `manifest.json` have no effect
+  - The manifest is read again for every verify and drill, so no restart is needed. A
+    poll only verifies clients with a new backup; run `verify` by hand to check sooner.
+  - Many editors, `sed -i` and `git pull` replace the file, while a container with a
+    single-file mount keeps the old one. Compare with `print-config`, and run
+    `docker restart ubverify` if it is outdated. Mounting the `hosts/` directory instead
+    avoids this.
+  - Changes to environment variables or mounts need `docker compose up -d`.
+
 - Verify fails for the old dumps of a container you removed
   - Delete the dumps, or list the databases to check [by name](manifest.md#dumps-by-name)
     instead of with a glob; dumps that are not listed are ignored.

@@ -388,7 +388,8 @@ def inspect_sqlite(path):
     try:
         integrity = con.execute("PRAGMA integrity_check").fetchone()[0]
         tables = con.execute(
-            "SELECT count(*) FROM sqlite_master WHERE type='table'"
+            "SELECT count(*) FROM sqlite_master WHERE type='table' "
+            "AND substr(name, 1, 7) <> 'sqlite_'"  # internal, such as statistics
         ).fetchone()[0]
     finally:
         con.close()
@@ -596,6 +597,17 @@ def drill_mariadb(src, img, work):
     return n > 0, f"{n} table(s) after restore into {img}"
 
 
+# A database analyzed by a SQLite built with STAT4 (or the older STAT3) has these
+# tables. Its dump fills them but relies on ANALYZE to create them, which only works
+# in such a build. Their names are reserved, hence writable_schema.
+SQLITE_STAT_TABLES = """
+PRAGMA writable_schema=ON;
+CREATE TABLE sqlite_stat3 (tbl, idx, neq, nlt, ndlt, sample);
+CREATE TABLE sqlite_stat4 (tbl, idx, neq, nlt, ndlt, sample);
+PRAGMA writable_schema=OFF;
+"""
+
+
 def drill_sqlite(src, _img, work):
     """Rebuild or copy a SQLite database and check its integrity."""
     mat = materialize(src, work)
@@ -604,6 +616,7 @@ def drill_sqlite(src, _img, work):
     target = work / (mat.name + ".rebuilt.db")  # .dump text -> rebuild
     con = sqlite3.connect(target)
     try:
+        con.executescript(SQLITE_STAT_TABLES)
         con.executescript(mat.read_text(errors="replace"))
     finally:
         con.close()

@@ -362,6 +362,20 @@ def test_empty_dump_fails(backup, kind):
     assert verify(backup, kind).failures()
 
 
+@pytest.mark.parametrize("table, ok", [("CREATE TABLE t (i);", True), ("", False)])
+def test_sqlite_drill_accepts_planner_statistics(backup, table, ok):
+    """Dumps fill sqlite_stat4 without creating it; it does not count as a table."""
+    text = (
+        f"BEGIN TRANSACTION;\n{table}\nANALYZE sqlite_schema;\n"
+        "INSERT INTO sqlite_stat1 VALUES('t','i','5 1');\n"
+        "INSERT INTO sqlite_stat4 VALUES('t','i','1','0','0',X'0201');\nCOMMIT;\n"
+    )
+    (backup / f"dumps/db.{STAMP}.sqlite").write_text(text)
+    checks = uv.Checks()
+    uv.run_drill("host", backup, {"dumps": {"sqlite": ["dumps/*"]}}, checks)
+    assert details(checks) == ("" if ok else "integrity=ok, tables=0")
+
+
 def test_sqlite_dump_that_ended_in_an_error_fails(backup):
     text = "BEGIN;\nCREATE TABLE t (i);\nROLLBACK; -- due to errors\n"
     (backup / f"dumps/db.{STAMP}.sqlite").write_text(text)
