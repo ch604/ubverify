@@ -4,6 +4,7 @@ import shutil
 
 import pytest
 
+import ubcommon as ub
 import ubverify as uv
 
 pytestmark = [
@@ -60,6 +61,45 @@ def test_pg_custom_format(backup, pg_source):
     output("cp", f"{pg_source}:/tmp/d", str(backup / f"dumps/db.{STAMP}.dump"))
     (result,) = drill(backup, "postgres")
     assert result["status"] == "pass", result["detail"]
+
+
+def version_dump(major, sql):
+    """A dump that only restores without errors into this Postgres version."""
+    return (
+        "DO $$ BEGIN ASSERT current_setting('server_version_num')::int / 10000 "
+        f"= {major}, 'wrong server version'; END $$;\n{sql}\n"
+    )
+
+
+def test_test_image_overrides_the_default_image(backup):
+    vchord = "ghcr.io/immich-app/postgres:19-vectorchord1.5.0"
+    host = {
+        "dumps": {
+            "postgres": ["dumps/*.psql"],
+            "path": "dumps",
+            "immich-db": {"type": "postgres", "test_image": vchord},
+        },
+        "images": {"postgres": PG_IMAGE},
+    }
+    app, immich = (backup / f"dumps/{n}.{STAMP}.psql" for n in ("app-db", "immich-db"))
+    app.write_text(version_dump(17, "CREATE TABLE t (i int);"))
+    immich.write_text(
+        version_dump(
+            19,
+            "CREATE EXTENSION vchord CASCADE;\n"
+            "CREATE TABLE t (v vector(3));\n"
+            "CREATE INDEX ON t USING vchordrq (v vector_l2_ops);",
+        )
+    )
+    cfg = ub.host_cfg({"defaults": {}, "hosts": {"host-a": host}}, "host-a")
+    checks = uv.Checks()
+    uv.run_drill("host-a", backup, cfg, checks)
+    assert not checks.failures()
+    details = {c["name"]: c["detail"] for c in checks.items if "restore" in c["name"]}
+    assert details == {
+        f"postgres restore {immich.name}": f"1 table(s) after restore into {vchord}",
+        f"postgres restore {app.name}": f"1 table(s) after restore into {PG_IMAGE}",
+    }
 
 
 def test_mariadb(backup):
