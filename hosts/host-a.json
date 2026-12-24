@@ -2,8 +2,13 @@
   "required": ["etc/**/*", "opt/**/*", "db-backups/*"],
   "configs": ["opt/*/docker-compose.yml"],
   "dumps": {
-    "postgres": ["db-backups/*.psql"],
-    "mariadb": ["db-backups/*.sql"],
-    "sqlite": ["db-backups/*.sqlite"]
+    "path": "db-backups",
+    "docmost-db": { "type": "postgres" },
+    "immich-db": {
+      "type": "postgres",
+      "test_image": "ghcr.io/immich-app/postgres:19-vectorchord1.5.0"
+    },
+    "wiki-db": { "type": "mariadb" },
+    "sonarr": { "type": "sqlite", "prefix": "_opt_sonarr_sonarr_db" }
   }
 }

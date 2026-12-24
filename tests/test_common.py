@@ -53,6 +53,16 @@ def test_invalid_patterns(pattern, error):
         ({"images": "postgres:17"}, "images: must be an object"),
         ({"images": {"sqlite": "x"}}, "images.sqlite: unknown key"),
         ({"images": {"postgres": " "}}, "non-empty image name"),
+        ({"dumps": {"path": "/x"}}, "dumps.path: pattern '/x'"),
+        ({"dumps": {"path": "x/*"}}, "dumps.path: 'x/*': wildcards"),
+        ({"dumps": {"path": ["x"]}}, "dumps.path: must be a directory"),
+        ({"dumps": {"app": "postgres"}}, "dumps.app: unknown key"),
+        ({"dumps": {"app": {}}}, "dumps.app: type: must be one of"),
+        ({"dumps": {"app": {"type": ["x"]}}}, "dumps.app: type: must be one of"),
+        ({"dumps": {"app": {"type": "mariadb", "image": "x"}}}, "image: unknown key"),
+        ({"dumps": {"app": {"type": "mariadb", "test_image": ""}}}, "non-empty image"),
+        ({"dumps": {"app": {"type": "sqlite", "test_image": "x"}}}, "not used"),
+        ({"dumps": {"app": {"type": "sqlite", "prefix": "a/b"}}}, "prefix: must be"),
     ],
 )
 def test_invalid_sections(section, error):

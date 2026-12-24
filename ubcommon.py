@@ -133,6 +133,7 @@ GLOB_KEYS = ("required", "flat_files", "configs", "nginx_configs")
 AGE_KEYS = ("max_age_days", "dump_max_age_days")
 DUMP_KINDS = {"postgres", "mariadb", "sqlite"}
 IMAGE_KEYS = {"postgres", "mariadb"}
+DATABASE_KEYS = {"type", "test_image", "prefix"}
 
 
 class ManifestError(Exception):
@@ -196,6 +197,62 @@ def image_errors(value):
     return ["must be a non-empty image name string"]
 
 
+def dump_path_errors(value):
+    """Problems with `dumps.path`, the directory of the named dumps."""
+    if not isinstance(value, str):
+        return ["must be a directory name string"]
+    if any(c in value for c in "*?["):
+        return [f"{value!r}: wildcards not allowed; name one directory"]
+    return pattern_errors(value)
+
+
+def database_errors(db):
+    """Problems with the settings of one named database."""
+    errs = [
+        f"{k}: unknown key (expected one of {sorted(DATABASE_KEYS)})"
+        for k in db
+        if k not in DATABASE_KEYS
+    ]
+    kind = db.get("type")
+    if kind not in sorted(DUMP_KINDS):
+        errs.append(f"type: must be one of {sorted(DUMP_KINDS)}")
+    if "test_image" in db:
+        errs += [f"test_image: {e}" for e in image_errors(db["test_image"])]
+        if kind == "sqlite":
+            errs.append("test_image: not used for sqlite, which needs no container")
+    prefix = db.get("prefix", "x")
+    if not isinstance(prefix, str) or not prefix.strip() or "/" in prefix:
+        errs.append("prefix: must be the start of a file name, without '/'")
+    return errs
+
+
+def dumps_errors(dumps):
+    """Problems with `dumps`: named databases, and globs per dump kind."""
+    if dumps is None:
+        return []
+    if not isinstance(dumps, dict):
+        return ["dumps: must be an object"]
+    errs = []
+    for key, value in dumps.items():
+        if key == "path":
+            found = dump_path_errors(value)
+        elif isinstance(value, dict):
+            found = database_errors(value)
+        elif key in DUMP_KINDS:
+            found = glob_list_errors(value)
+        elif value is None:  # drops a database inherited from defaults
+            found = []
+        else:
+            found = [
+                (
+                    f"unknown key (expected {sorted(DUMP_KINDS)}, or a database "
+                    f'name with an object such as {{"type": "postgres"}})'
+                )
+            ]
+        errs += [f"dumps.{key}: {e}" for e in found]
+    return errs
+
+
 def section_errors(cfg):
     """All problems in one manifest section (defaults, or a merged host)."""
     errs = [
@@ -212,7 +269,7 @@ def section_errors(cfg):
     for key in GLOB_KEYS:
         if cfg.get(key) is not None:
             errs += [f"{key}: {e}" for e in glob_list_errors(cfg[key])]
-    errs += object_errors(cfg, "dumps", DUMP_KINDS, glob_list_errors)
+    errs += dumps_errors(cfg.get("dumps"))
     errs += object_errors(cfg, "images", IMAGE_KEYS, image_errors)
     return errs
 
@@ -296,7 +353,13 @@ def cfg_patterns(cfg, key):
 def dump_patterns(cfg, kind):
     """The configured globs for one dump kind, or []."""
     v = (cfg.get("dumps") or {}).get(kind)
-    return list(v) if v else []
+    return list(v) if isinstance(v, list) else []
+
+
+def dump_databases(cfg):
+    """The databases configured by name: name -> its settings."""
+    dumps = cfg.get("dumps") or {}
+    return {name: v for name, v in dumps.items() if isinstance(v, dict)}
 
 
 # ============================================================ file helpers

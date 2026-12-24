@@ -471,6 +471,61 @@ def test_drill_fails_when_nothing_was_restored(backup, monkeypatch):
     assert details(checks).startswith("0 table(s)")
 
 
+def write_dumps(backup, *names, stamp=STAMP):
+    for name in names:
+        (backup / f"dumps/{name}.{stamp}.psql").write_bytes(PG_DUMP)
+
+
+def test_only_named_dumps_are_checked(backup):
+    write_dumps(backup, "app", "special-db", "app-old")
+    write_dumps(backup, "app", "removed", stamp="2020-01-01T00:00:00+00:00")
+    dumps = {
+        "path": "dumps/",
+        "app": {"type": "postgres"},
+        "special": {"type": "postgres", "prefix": "special-db"},
+        "inherited": None,
+    }
+    checks = uv.Checks()
+    uv.verify_backup(backup, {"dumps": dumps}, checks)
+    assert [(c["name"], c["status"]) for c in checks.items] == [
+        (f"postgres app.{STAMP}.psql", "pass"),
+        (f"postgres special-db.{STAMP}.psql", "pass"),
+    ]
+
+
+def test_named_database_without_a_dump_fails(backup):
+    write_dumps(backup, "app-old")
+    dumps = {"path": "dumps", "app": {"type": "postgres"}}
+    checks = uv.Checks()
+    uv.verify_backup(backup, {"dumps": dumps}, checks)
+    assert "no app.<timestamp>.* in dumps; names found: app-old" in details(checks)
+
+
+def test_drill_images_of_named_and_other_dumps(backup, monkeypatch):
+    docker = FakeDocker()
+    monkeypatch.setattr(uv, "run_cmd", docker)
+    write_dumps(backup, "app", "immich", "other")
+    manifest = {
+        "defaults": {"images": {"postgres": "pg:16"}, "dumps": {"path": "dumps"}},
+        "hosts": {
+            "host": {
+                "dumps": {
+                    "app": {"type": "postgres"},
+                    "immich": {"type": "postgres", "test_image": "vchord:19"},
+                    "postgres": ["dumps/*"],
+                }
+            }
+        },
+    }
+    checks = uv.Checks()
+    uv.run_drill("host", backup, ub.host_cfg(manifest, "host"), checks)
+    assert not checks.failures()
+    started = [cmd[-1] for cmd in docker.commands if cmd[1] == "run"]
+    assert started == ["pg:16", "vchord:19", "pg:16"]
+    restored = [c["name"].split()[-1] for c in checks.items if "restore" in c["name"]]
+    assert restored == [f"{n}.{STAMP}.psql" for n in ("app", "immich", "other")]
+
+
 def test_expected_postgres_restore_errors_are_ignored():
     ignored = (
         'ERROR:  role "postgres" already exists\n'

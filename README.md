@@ -251,6 +251,7 @@ group element helps to identify related log lines.
 | `dumps` | `mariadb <file>` | `MariaDB dump` header, `CREATE TABLE`, and `Dump completed` trailer |
 | `dumps` | `sqlite <file>` | binary DB passes `PRAGMA integrity_check` with ≥1 table; text `.dump` contains `CREATE TABLE` and ends with `COMMIT;` |
 | `dumps` | `<kind> dumps present` | reported as a failure when the configured globs match no file |
+| `dumps` | `<kind> dump of <name> present` | reported as a failure when a database listed by name has no dump |
 | `dumps` | `<kind> <file> freshness` | reported as a failure when the newest dump is more than `dump_max_age_days` (default 2) older than the backup |
 
 Notes:
@@ -298,11 +299,13 @@ backup is the one that gets checked.
 1. **Files and configs:** every file matched by `flat_files`, `configs` and
    `nginx_configs` is copied to a scratch directory under `/restore-drill`, checksummed
    against the source (SHA-256), and the copied configs are parsed again.
-2. **Postgres:** each dump matched by `dumps.postgres` is restored into a throwaway
+2. **Postgres:** each selected dump is restored into a throwaway
    container from `images.postgres` (custom format via `pg_restore`, plain SQL via `psql`)
    then the count of non-system tables across all databases must be > 0. Any SQL error
    fails the drill, except those expected in a fresh cluster (such as existing or missing
-   roles). If a dump needs an extension, set `images.postgres` to an image that has it.
+   roles). If one database needs another version or an extension (such as Immich with
+   VectorChord), list it by name with its own
+   [`test_image`](manifest.md#dumps-by-name).
 3. **MariaDB:** same shape, `images.mariadb`, import via the `mariadb` client, count of
    non-system tables must be > 0.
 4. **SQLite:** binary databases are opened read-only and integrity-checked; text `.dump`
@@ -488,6 +491,10 @@ The container schedules itself; nothing external is required.
 - Verify fails with `newest dump is ... older than the backup`
   - The last dumps failed and were removed, or the database is dumped less often than
     `dump_max_age_days`. Look for errors in the client's backup log in UrBackup.
+
+- Verify fails for the old dumps of a container you removed
+  - Delete the dumps, or list the databases to check [by name](manifest.md#dumps-by-name)
+    instead of with a glob; dumps that are not listed are ignored.
 
 - Verify fails with `<kind> dumps present: no files matched`
   - The host has no such dumps, but inherits the globs from `defaults`. Set the kind to

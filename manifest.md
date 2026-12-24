@@ -67,6 +67,7 @@ lines.
 | `dumps.sqlite` | array of globs | `[]` | dumps | Each matching file must be a SQLite database (or SQL dump). |
 | `images.postgres` | string | `"postgres:17"` | none | Container image used by the restore drill for Postgres dumps. |
 | `images.mariadb` | string | `"mariadb:11"` | none | Container image used by the restore drill for MariaDB dumps. |
+| `dumps.path`, `dumps.<name>` | string, object | unset | dumps | Databases to check by name (see [below](#dumps-by-name)). |
 
 ### Disabling a check
 
@@ -111,9 +112,58 @@ A file matched by a dump glob that does not meet its check **fails**, so keep ea
 limited to files of that kind. Files ending in `.gz` are decompressed transparently for
 every check and for the drill.
 
+### Dumps by name
+
+List databases by name to choose exactly which ones are checked and drilled, and with
+which image:
+
+```json
+"dumps": {
+  "path": "db-backups",
+  "docmost-db": {
+    "type": "postgres"
+  },
+  "immich-db": {
+    "type": "postgres",
+    "test_image": "ghcr.io/immich-app/postgres:19-vectorchord1.5.0"
+  },
+  "wiki-db": {
+    "type": "mariadb"
+  },
+  "sonarr": {
+    "type": "sqlite",
+    "prefix": "_opt_sonarr_sonarr_db"
+  }
+}
+```
+
+| Key | Required | Meaning |
+| --- | --- | --- |
+| `path` | no | Directory inside the backup that holds the dumps, without wildcards. Default: the backup root. Can be set once in `defaults`. |
+| `<name>.type` | yes | `postgres`, `mariadb` or `sqlite`. |
+| `<name>.test_image` | no | Image for the restore drill of this database. Default: `images.<type>`. Not allowed for `sqlite`. |
+| `<name>.prefix` | no | Start of the dump's file name, when it differs from the name. |
+
+- The name (or `prefix`) must be the whole file name up to the timestamp: `immich-db` finds
+  `immich-db.<timestamp>.psql`, but not `immich-db-old.<timestamp>.psql`. With
+  [`urbackup_prefilebackup`](urbackup_prefilebackup.md) that is the container name, or for
+  SQLite the path with `/` and `.` replaced by `_`.
+- Every listed database must have a dump; a missing one **fails** and the message shows
+  the names that were found.
+- Files of databases that are not listed are ignored, such as old dumps of a removed
+  container. A new database is therefore not checked until you add it.
+- `null` drops a database inherited from `defaults`: `"wiki-db": null`.
+- For `test_image`, use the major version the database runs on, or a newer one. A dump
+  from a newer version may not restore into an older one.
+
+Names and globs can be combined. The globs then cover only the files that do not belong
+to a named database, so you can list just the databases that need their own image. Old
+dumps matched by a glob are still checked, and fail once they are older than
+`dump_max_age_days`.
+
 ### nginx configs
 
-nginx files have their own key because `.conf` is used by many other programs and site
+nginx files have their own key because `.conf` is used by many other programs, and site
 files often have no extension at all:
 
 ```json
@@ -181,9 +231,9 @@ real JSON arrays of strings:
 
 Also rejected: unknown keys in a section, unknown top-level keys (only `defaults` and
 `hosts`), unknown dump kinds (only `postgres`, `mariadb`, `sqlite`), unknown image keys
-(only `postgres`, `mariadb`), a non-object `defaults`/`hosts`/`dumps`/`images`, an empty
-or whitespace-padded pattern, and a non-positive or non-numeric
-`max_age_days` or `dump_max_age_days`.
+(only `postgres`, `mariadb`), a named database without a valid `type`, a non-object
+`defaults`/`hosts`/`dumps`/`images`, an empty or whitespace-padded pattern, and a
+non-positive or non-numeric `max_age_days` or `dump_max_age_days`.
 
 Problems in the file structure and in `defaults` are reported together at startup:
 
@@ -201,7 +251,7 @@ A host section is checked when that client's turn comes, after merging it with
 [2026-12-22 15:47:07] manifest error:
 [2026-12-22 15:47:07] errors for client 'host-b':
 flat_files: must be a JSON array of strings, e.g. ["opt/**/*"]; use [] to disable
-dumps.mysql: unknown key (expected ['mariadb', 'postgres', 'sqlite'])
+dumps.wiki-db: type: must be one of ['mariadb', 'postgres', 'sqlite']
 ```
 
 Exit status: `0` all checks passed, `1` one or more checks failed, `2` manifest invalid
@@ -212,8 +262,8 @@ or unreadable.
 The effective config for a client is `defaults` deep-merged with the client's section
 (or `<client>.json`):
 
-- **Objects merge key by key** (`dumps`, `images`): a host can override one dump kind or
-  one image without repeating the rest.
+- **Objects merge key by key** (`dumps`, `images`): a host can override one dump kind,
+  named database or image without repeating the rest.
 - **Arrays and scalars replace wholesale**: `flat_files` in a host section replaces the
   inherited `flat_files` entirely, so restate any default patterns you still want. Use
   `[]` to drop them.
@@ -224,9 +274,10 @@ The effective config for a client is `defaults` deep-merged with the client's se
 
 - `flat_files`, `configs` and `nginx_configs` are copied to a scratch directory and
   checksummed against the backup, then the copied config files are parsed again.
-- Each file matched by `dumps.postgres` / `dumps.mariadb` is restored into a throwaway
-  container from `images.postgres` / `images.mariadb`; the table count must be above zero.
-- Files matched by `dumps.sqlite` are imported/opened in-process and queried.
+- Each Postgres and MariaDB dump is restored into a throwaway container from the
+  `test_image` of its database, or else from `images.postgres` / `images.mariadb`;
+  the table count must be above zero.
+- SQLite dumps are imported/opened in-process and queried.
 - Disabled kinds (`[]` or absent) are skipped.
 
 ## Checking your manifest

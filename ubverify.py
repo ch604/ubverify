@@ -47,6 +47,8 @@ from ubcommon import (
     contains,
     derive_required,
     discover_clients,
+    dump_databases,
+    dump_name_parts,
     dump_patterns,
     dump_time,
     expand,
@@ -238,23 +240,65 @@ def check_configs(root, cfg, checks, group):
         )
 
 
-def select_dumps(root, cfg, kind, checks, group):
-    """The newest dump per database for one kind. Configured patterns that match
-    nothing are a failure: that is what a failed dump job looks like."""
-    patterns = dump_patterns(cfg, kind)
-    if not patterns:
-        log(f"[{group}] {kind} dumps not configured; skipping")
-        return []
-    files = expand(root, patterns)
-    if not files:
-        checks.add(
-            group,
-            f"{kind} dumps present",
-            False,
-            f"no files matched {patterns}; use [] to disable",
-        )
-        return []
-    return latest_per_prefix(files, group, kind)
+def select_named_dumps(root, cfg, checks, group):
+    """The newest dump of each database configured by name, as (kind, file,
+    image), and the set of all files that belong to those databases. A database
+    without a dump is a failure."""
+    databases = dump_databases(cfg)
+    if not databases:
+        return [], set()
+    path = (cfg["dumps"].get("path") or "").rstrip("/")
+    by_prefix = {}
+    for f in expand(root, [f"{path}/*" if path else "*"]):
+        by_prefix.setdefault(dump_name_parts(f)[0], []).append(f)
+    selected, claimed = [], set()
+    for name, db in databases.items():
+        kind, prefix = db["type"], db.get("prefix", name)
+        files = by_prefix.get(prefix, [])
+        claimed.update(files)
+        if not files:
+            checks.add(
+                group,
+                f"{kind} dump of {name} present",
+                False,
+                f"no {prefix}.<timestamp>.* in {path or 'the backup root'}; "
+                f"names found: {', '.join(sorted(by_prefix)[:10]) or 'none'}",
+            )
+        for f in latest_per_prefix(files, group, kind):
+            selected.append((kind, f, db.get("test_image") or image_for(cfg, kind)))
+    return selected, claimed
+
+
+def select_dumps(root, cfg, checks, group):
+    """The dumps to check, as (kind, file, image): the newest one of each named
+    database, then the newest per database among the other files that match the
+    globs. Globs that match nothing are a failure: that is what a failed dump job
+    looks like."""
+    selected, claimed = select_named_dumps(root, cfg, checks, group)
+    named_kinds = {kind for kind, *_ in selected}
+    for kind in DUMP_CHECKS:
+        patterns = dump_patterns(cfg, kind)
+        if not patterns:
+            if kind not in named_kinds:
+                log(f"[{group}] {kind} dumps not configured; skipping")
+            continue
+        files = expand(root, patterns)
+        if not files:
+            checks.add(
+                group,
+                f"{kind} dumps present",
+                False,
+                f"no files matched {patterns}; use [] to disable",
+            )
+        others = [f for f in files if f not in claimed]
+        image = image_for(cfg, kind)
+        selected += [(kind, f, image) for f in latest_per_prefix(others, group, kind)]
+    return selected
+
+
+def image_for(cfg, kind):
+    """The image to drill a dump kind with, unless its database names another."""
+    return (cfg.get("images") or {}).get(kind) or DEFAULT_IMAGES.get(kind)
 
 
 def check_dump_age(f, kind, backup, max_age_days, checks, group):
@@ -369,10 +413,9 @@ DUMP_CHECKS = {
 def check_dumps(root, cfg, checks, group):
     """Check the newest dump of every database."""
     max_age = cfg.get("dump_max_age_days") or DEFAULT_DUMP_MAX_AGE_DAYS
-    for kind, check in DUMP_CHECKS.items():
-        for f in select_dumps(root, cfg, kind, checks, group):
-            checks.add(group, f"{kind} {f.name}", *attempt(check, f))
-            check_dump_age(f, kind, root, max_age, checks, group)
+    for kind, f, _ in select_dumps(root, cfg, checks, group):
+        checks.add(group, f"{kind} {f.name}", *attempt(DUMP_CHECKS[kind], f))
+        check_dump_age(f, kind, root, max_age, checks, group)
 
 
 def verify_backup(root, cfg, checks):
@@ -447,11 +490,6 @@ def drill_container(kind, image, env, ready_cmd):
         run_cmd(["docker", "rm", "-f", "-v", cname])
 
 
-def image_for(cfg, kind):
-    """The container image to drill a dump kind with."""
-    return (cfg.get("images") or {}).get(kind) or DEFAULT_IMAGES[kind]
-
-
 def sha256(path):
     """SHA-256 of a file as hex."""
     with open(path, "rb") as fh:
@@ -517,9 +555,8 @@ def count_pg_tables(cname):
     )
 
 
-def drill_postgres(src, cfg, work):
+def drill_postgres(src, img, work):
     """Restore a Postgres dump into a throwaway container and count tables."""
-    img = image_for(cfg, "postgres")
     mat = materialize(src, work)
     # The image's init phase runs a socket-only server, so wait for TCP.
     ready = ["pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
@@ -539,9 +576,8 @@ def drill_postgres(src, cfg, work):
     return n > 0, f"{n} table(s) after restore into {img}"
 
 
-def drill_mariadb(src, cfg, work):
+def drill_mariadb(src, img, work):
     """Restore a MariaDB dump into a throwaway container and count tables."""
-    img = image_for(cfg, "mariadb")
     mat = materialize(src, work)
     ready = ["healthcheck.sh", "--connect", "--innodb_initialized"]
     with drill_container(
@@ -560,7 +596,7 @@ def drill_mariadb(src, cfg, work):
     return n > 0, f"{n} table(s) after restore into {img}"
 
 
-def drill_sqlite(src, _cfg, work):
+def drill_sqlite(src, _img, work):
     """Rebuild or copy a SQLite database and check its integrity."""
     mat = materialize(src, work)
     if read_head(mat, 16).startswith(b"SQLite format 3"):
@@ -588,10 +624,9 @@ def run_drill(client, backup, cfg, checks, keep_workdir=False):
     try:
         checks.add("drill", "workdir", True, str(work))
         drill_flat(backup, cfg, checks, "drill", work)
-        for kind, drill in DUMP_DRILLS.items():
-            for f in select_dumps(backup, cfg, kind, checks, "drill"):
-                result = attempt(drill, f, cfg, work)
-                checks.add("drill", f"{kind} restore {f.name}", *result)
+        for kind, f, img in select_dumps(backup, cfg, checks, "drill"):
+            result = attempt(DUMP_DRILLS[kind], f, img, work)
+            checks.add("drill", f"{kind} restore {f.name}", *result)
     finally:
         if keep_workdir:
             log(f"keeping workdir {work}")
