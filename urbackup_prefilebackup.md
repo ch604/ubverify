@@ -26,13 +26,13 @@ The client needs `docker`, also for SQLite. Include the dump directory
 
 ## What it writes
 
-One file per container or database and run, named `<name>.<UTC time>.<extension>`:
+One file per container or database and run, named `<name>.<UTC time>.<extension>.gz`:
 
 | Kind | Example | Manifest pattern |
 | --- | --- | --- |
-| Postgres | `docmost-db.2026-12-22T01:00:00+00:00.psql` | `"postgres": ["db-backups/*.psql"]` |
-| MariaDB | `wiki-db.2026-12-22T01:00:00+00:00.sql` | `"mariadb": ["db-backups/*.sql"]` |
-| SQLite | `_opt_app_data_db.2026-12-22T01:00:00+00:00.sqlite` | `"sqlite": ["db-backups/*.sqlite"]` |
+| Postgres | `docmost-db.2026-12-22T01:00:00+00:00.psql.gz` | `"postgres": ["db-backups/*.psql.gz"]` |
+| MariaDB | `wiki-db.2026-12-22T01:00:00+00:00.sql.gz` | `"mariadb": ["db-backups/*.sql.gz"]` |
+| SQLite | `_opt_app_data_db.2026-12-22T01:00:00+00:00.sqlite.gz` | `"sqlite": ["db-backups/*.sqlite.gz"]` |
 
 Depending on what else the client backs up, the directory may be stored as
 `home/db-backups/` instead; adjust the patterns to match.

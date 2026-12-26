@@ -21,19 +21,21 @@ BACKUP_LOCATION="/home/db-backups"
 STARTTIME=$(date -u -Iseconds)
 RETENTION=5
 
+set -o pipefail
+
 container_running() {
 	[[ "$(docker container inspect -f '{{.State.Running}}' "$1" 2> /dev/null)" == "true" ]]
 }
 
-# usage: dump_to FILE COMMAND [ARGS...]
+# usage: dump_gzip_to FILE COMMAND [ARGS...]
 # write the output of a command to FILE, removing FILE if the command fails
-dump_to() {
+dump_gzip_to() {
 	local filename="$1"
 	shift
 	touch "$filename"
 	chmod 600 "$filename"
-	if ! "$@" > "$filename"; then
-		echo "$1 returned a non-zero exit code, cleaning up $filename"
+	if ! "$@" | gzip > "$filename"; then
+		echo "$1 or gzip returned a non-zero exit code, cleaning up $filename"
 		rm -f "${filename:?}"
 		return 1
 	fi
@@ -48,9 +50,9 @@ backup_pgsql() {
 		fi
 		echo "backing up pgsql container $container"
 		read -ra args <<< "${PGSQL_ARGS[$container]}"
-		dump_to "${BACKUP_LOCATION}/${container}.${STARTTIME}.psql" \
+		dump_gzip_to "${BACKUP_LOCATION}/${container}.${STARTTIME}.psql.gz" \
 			docker exec -i "$container" pg_dumpall "${args[@]}" \
-			&& rotate_backup "$container" psql
+			&& rotate_backup "$container" psql.gz
 	done
 }
 
@@ -63,9 +65,9 @@ backup_maria() {
 		fi
 		echo "backing up mariadb container $container"
 		read -ra args <<< "${MARIADB_ARGS[$container]}"
-		dump_to "${BACKUP_LOCATION}/${container}.${STARTTIME}.sql" \
+		dump_gzip_to "${BACKUP_LOCATION}/${container}.${STARTTIME}.sql.gz" \
 			docker exec -i "$container" mariadb-dump --all-databases "${args[@]}" \
-			&& rotate_backup "$container" sql
+			&& rotate_backup "$container" sql.gz
 	done
 }
 
@@ -75,7 +77,7 @@ backup_sqlite() {
 	for path in "${SQLITE_PATHS[@]}"; do
 		nicepath="${path//[.\/]/_}"
 		echo "backing up sqlite file $path"
-		dump_to "${BACKUP_LOCATION}/${nicepath}.${STARTTIME}.sqlite" \
+		dump_gzip_to "${BACKUP_LOCATION}/${nicepath}.${STARTTIME}.sqlite.gz" \
 			docker run \
 			--rm \
                 	--network none \
@@ -88,7 +90,7 @@ backup_sqlite() {
         		-cmd ".timeout 10000" \
                 	"/db/$(basename "$path")" \
                 	.dump \
-		&& rotate_backup "$nicepath" sqlite
+		&& rotate_backup "$nicepath" sqlite.gz
 	done
 }
 

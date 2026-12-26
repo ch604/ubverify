@@ -3,6 +3,8 @@
 import subprocess
 from pathlib import Path
 
+import ubcommon as ub
+
 SCRIPT = Path(__file__).parent.parent / "urbackup_prefilebackup"
 
 
@@ -32,10 +34,10 @@ def run(tmp_path, containers="", args="", docker_exit=0, running="true", **confi
 
 def test_arguments_are_split_and_optional(tmp_path):
     dumps = run(tmp_path, "app other", 'PGSQL_ARGS["other"]="-U immich"')
-    (app,) = dumps.glob("app.*.psql")
-    (other,) = dumps.glob("other.*.psql")
-    assert app.read_text() == "<exec><-i><app><pg_dumpall>"
-    assert other.read_text() == "<exec><-i><other><pg_dumpall><-U><immich>"
+    (app,) = dumps.glob("app.*.psql.gz")
+    (other,) = dumps.glob("other.*.psql.gz")
+    assert ub.read_head(app) == b"<exec><-i><app><pg_dumpall>"
+    assert ub.read_head(other) == b"<exec><-i><other><pg_dumpall><-U><immich>"
 
 
 def test_failed_dump_is_removed(tmp_path):
@@ -45,14 +47,14 @@ def test_failed_dump_is_removed(tmp_path):
 def test_rotation_only_touches_the_same_name_and_type(tmp_path):
     dumps = tmp_path / "db.backups"
     dumps.mkdir()
-    for name, ext in (("app", "psql"), ("app", "sql"), ("app-db", "psql")):
+    for name, ext in (("app", "psql.gz"), ("app", "sql.gz"), ("app-db", "psql.gz")):
         for day in range(1, 7):
             (dumps / f"{name}.2026-01-0{day}T00:00:00+00:00.{ext}").touch()
     run(tmp_path, "app")
-    kept = sorted(p.name for p in dumps.glob("app.*.psql"))
+    kept = sorted(p.name for p in dumps.glob("app.*.psql.gz"))
     assert len(kept) == 5
     assert kept[0].startswith("app.2026-01-03")
-    assert len(list(dumps.glob("app.*.sql"))) == 6
+    assert len(list(dumps.glob("app.*.sql.gz"))) == 6
     assert len(list(dumps.glob("app-db.*"))) == 6
 
 
@@ -62,25 +64,25 @@ def test_stopped_container_is_skipped(tmp_path):
 
 
 def test_mariadb_dump(tmp_path):
-    (dump,) = run(tmp_path, MARIADB_CONTAINERS="db").glob("db.*.sql")
-    assert dump.read_text() == "<exec><-i><db><mariadb-dump><--all-databases>"
+    (dump,) = run(tmp_path, MARIADB_CONTAINERS="db").glob("db.*.sql.gz")
+    assert ub.is_gzip(dump)  # the readers below accept plain files too
+    assert ub.read_head(dump) == b"<exec><-i><db><mariadb-dump><--all-databases>"
     assert dump.stat().st_mode & 0o777 == 0o600
 
 
 def test_sqlite_dump_mounts_the_folder(tmp_path):
     dumps = run(tmp_path, SQLITE_PATHS='"/opt/my app/abs.sqlite"')
-    (dump,) = dumps.glob("_opt_my app_abs_sqlite.*.sqlite")
-    command = dump.read_text()
+    (dump,) = dumps.glob("_opt_my app_abs_sqlite.*.sqlite.gz")
     # the folder, not the file: recent writes are in the -wal file next to it
-    assert "<type=bind,source=/opt/my app,target=/db>" in command
-    assert "<sqlite3><-readonly>" in command
-    assert command.endswith("</db/abs.sqlite><.dump>")
+    assert ub.contains(dump, b"<type=bind,source=/opt/my app,target=/db>")
+    assert ub.contains(dump, b"<sqlite3><-readonly>")
+    assert ub.read_tail(dump).endswith(b"</db/abs.sqlite><.dump>")
 
 
 def test_failed_sqlite_dump_keeps_older_dumps(tmp_path):
     dumps = tmp_path / "db.backups"
     dumps.mkdir()
     for day in range(1, 7):
-        (dumps / f"_a_db.2026-01-0{day}T00:00:00+00:00.sqlite").touch()
+        (dumps / f"_a_db.2026-01-0{day}T00:00:00+00:00.sqlite.gz").touch()
     run(tmp_path, SQLITE_PATHS="/a.db", docker_exit=1)
     assert len(list(dumps.iterdir())) == 6

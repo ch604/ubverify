@@ -4,7 +4,7 @@
   "configs": ["srv/www/config/*.yml", "etc/php/*/fpm/php.ini"],
   "nginx_configs": ["etc/nginx/nginx.conf", "etc/nginx/sites-available/*"],
   "dumps": {
-    "mariadb": ["db-backups/*.sql"]
+    "mariadb": ["db-backups/*.sql.gz"]
   },
   "images": {
     "mariadb": "mariadb:10.11"
