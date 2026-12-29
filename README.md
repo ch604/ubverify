@@ -25,10 +25,10 @@ The repo also has two optional extras:
 
 - [`ub_multiline.js`](https://github.com/ch604/ubverify/wiki/Tampermonkey), a browser script
   that makes long path lists in the UrBackup web interface easier to edit;
-- [`urbackup_prefilebackup`](https://github.com/ch604/ubverify/wiki/Urbackup-Prefile), a script
-  for your **clients** that dumps gzipped Postgres, MariaDB and SQLite databases right before
-  each backup, with file names that the verifier understands. If you use this script, then
-  reference the recommended globs in the link in this bullet point for your manifest file.
+- [`urbackup_prefilebackup`](https://github.com/ch604/ubverify/wiki/Urbackup-Prefile), a
+  script for your **clients** that dumps gzipped Postgres, MariaDB and SQLite databases right
+  before each backup, with file names that the verifier understands. If you use this script,
+  then reference the recommended globs in the link in this bullet point for your manifest file.
 
 ## Contents
 
