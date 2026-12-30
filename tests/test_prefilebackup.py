@@ -133,7 +133,7 @@ def test_inventory_can_be_disabled(tmp_path):
 
 
 def shell_function(name):
-    return re.search(rf"^{name}\(\) \{{\n.*?^\}}\n", SCRIPT.read_text(), re.M | re.S)[0]
+    return re.search(rf"^{name}\(\) \{{\n.*?^\}}\n", SCRIPT.read_text(), re.MULTILINE | re.DOTALL)[0]
 
 
 def list_packages(tmp_path, **stubs):
