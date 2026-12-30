@@ -186,3 +186,23 @@ def test_yum_packages_are_the_ones_asked_for(tmp_path):
         check=True,
     ).stdout
     assert out.split() == ["bind-utils", "tree"]
+
+
+def test_containers_are_listed_with_their_compose_labels(tmp_path):
+    stub = tmp_path / "docker"
+    stub.write_text(
+        "#!/bin/bash\n[[ $1 == ps ]] && { echo aaa; echo bbb; exit; }\n"
+        "printf '<%s>' \"$@\"\necho\necho /web\n"
+    )
+    stub.chmod(0o755)
+    script = shell_function("list_containers") + "\nlist_containers"
+    out = subprocess.run(
+        ["bash", "-c", script],
+        env={"PATH": f"{tmp_path}:/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' in out
+    assert "><aaa><bbb>" in out
+    assert out.endswith("\nweb\n")  # docker starts names with a slash

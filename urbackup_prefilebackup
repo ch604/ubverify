@@ -156,9 +156,24 @@ yum_user_packages() {
 	done | sort -u
 }
 
+# name, image, state, compose project and directory of every container. "inspect"
+# reads labels the same way in docker and podman, unlike "ps" and "compose ls"
+list_containers() {
+	local ids format label="com.docker.compose" tab=$'\t'
+	command -v docker > /dev/null || return 0
+	ids=$(timeout 60 docker ps --all --quiet) || return
+	echo "## containers (name, image, state, project, directory)"
+	[[ -n "$ids" ]] || return 0
+	format="{{.Name}}$tab{{.Config.Image}}$tab{{.State.Status}}"
+	format+="$tab{{index .Config.Labels \"$label.project\"}}"
+	format+="$tab{{index .Config.Labels \"$label.project.working_dir\"}}"
+	# shellcheck disable=SC2086 # one argument per id
+	timeout 60 docker container inspect --format "$format" $ids | sed 's|^/||'
+}
+
 inventory_docker() {
 	local status=0
-	run_section "compose projects" docker compose ls --all || status=1
+	list_containers || status=1
 	run_section "images" docker image ls || status=1
 	run_section "volumes" docker volume ls || status=1
 	return "$status"

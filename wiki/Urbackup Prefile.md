@@ -17,8 +17,9 @@ chmod 700 /usr/local/etc/urbackup/prefilebackup
 The client needs `docker` for the database dumps, and `python3` for the inventory.
 Include the dump directory (`BACKUP_LOCATION`, by default `/home/db-backups`) and the
 inventory directory (`INVENTORY_LOCATION`, by default `/home/restore-inventory`) in the
-directories UrBackup backs up, as well as supporting firewall files; `/etc/csf`, `/etc/firewalld`,
-`/etc/ufw`, `/usr/local/csf/bin` if there are any csfpost hooks stored there, etc.
+directories UrBackup backs up, as well as supporting firewall files; `/etc/csf`,
+`/etc/firewalld`, `/etc/ufw`, `/usr/local/csf/bin` if there are any csfpost hooks stored
+there, etc.
 
 | Array name | Usage | Purpose |
 | --- | --- | --- |
@@ -76,7 +77,7 @@ Include `INVENTORY_LOCATION` in the directories UrBackup backs up.
 | `restore.json` | hostname, distro, architecture, hardware, disks, boot mode, network, plus your template |
 | `packages.txt` | packages installed on request, from `apt`, `dnf` or `yum` |
 | `users.json` | accounts with uid 1000 and up, `SERVICE_ACCOUNTS`, and their groups |
-| `docker.txt` | compose projects, images and volumes |
+| `docker.txt` | containers with their compose project and directory, images and volumes |
 | `systemd.txt` | enabled unit files |
 | `network.txt` | addresses, routes, and nftables, ufw, firewalld and csf rules |
 | `nonpkg.txt` | files in `/usr/local/bin` and `/opt/*/bin`, snap and flatpak lists |
@@ -88,6 +89,46 @@ Each run removes the previous files first. A file that cannot be collected is le
 and logged, without failing the backup. So is a file with nothing to record, such as
 `packages.txt` on a host without apt. `restore.json` is left out if the template is not
 valid JSON.
+
+### Portainer stacks
+
+A stack deployed through Portainer has no compose file in the usual places. Its
+directory in `docker.txt`, such as `/data/compose/3`, is a path inside the Portainer
+container. The files are in Portainer's data volume, on the machine that runs the
+**Portainer server**, also for stacks deployed to other machines through an agent.
+
+Find the volume, usually `/var/lib/docker/volumes/portainer_data/_data`:
+
+```bash
+docker volume inspect portainer_data -f '{{.Mountpoint}}'
+```
+
+Back up the whole directory on that machine. In UrBackup, `|` gives it a readable name:
+
+```text
+/var/lib/docker/volumes/portainer_data/_data|portainer_data
+```
+
+| In the volume | Content |
+| --- | --- |
+| `compose/<stack id>/` | compose files and `stack.env` |
+| `portainer.db` | stack definitions and names, environments, users, credentials |
+| `certs/` and other files | Portainer's own keys and certificates |
+
+Then check it in that machine's manifest entry, keeping the patterns it already has:
+
+```json
+"required": [
+  "portainer_data/portainer.db",
+  "portainer_data/compose/**/*"
+],
+"configs": ["portainer_data/compose/**/*.yml"]
+```
+
+`portainer.db` is a live database, so a file copy taken during a change may not be
+usable. For a consistent copy, also use Portainer's own backup (**Settings** > **Back up
+Portainer**) and store the archive in a directory UrBackup backs up. Both hold
+credentials. Neither holds your application volumes.
 
 ### Firewalls
 

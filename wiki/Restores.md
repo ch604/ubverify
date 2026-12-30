@@ -52,7 +52,7 @@ the manifest's `required` so `ubverify` fails if one is missing from a backup.
 ├── restore.json        # machine metadata + ordering + acceptance checks (detected values + your template)
 ├── packages.txt        # apt, dnf or yum packages installed on request
 ├── users.json          # accounts with uid>=1000 + SERVICE_ACCOUNTS, their groups, no hashes
-├── docker.txt          # docker compose ls --all; docker image ls; docker volume ls
+├── docker.txt          # containers and their compose projects, images, volumes
 ├── systemd.txt         # systemctl list-unit-files --state=enabled
 ├── network.txt         # addresses, routes; nftables, ufw, firewalld and csf rules
 └── nonpkg.txt          # files in /usr/local/bin and /opt/*/bin, snap and flatpak lists
