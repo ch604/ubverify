@@ -85,3 +85,13 @@ with a finished **file** backup.
    ```
 
    Add `--keep-workdir` after `drill` to look at the restored files afterwards.
+
+8. **Set up the prefilebackup script** on each of your backed-up machines:
+
+   ```bash
+   wget -o /usr/local/etc/urbackup/prefilebackup https://raw.githubusercontent.com/ch604/ubverify/refs/heads/main/urbackup_prefilebackup
+   ```
+
+   See [urbackup_prefilebackup](Urbackup-Prefile) for configuration details. Then, add
+   the inventory and database backup folders to your urbackup configuration, as well as
+   any firewall directories, which support [Restores](Restores).

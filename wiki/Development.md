@@ -1,6 +1,6 @@
 # Development
 
-The code needs Python 3.14 or newer.
+The code needs Python 3.15 or newer.
 
 ```bash
 pip install -r requirements-dev.txt
@@ -12,8 +12,7 @@ pytest -m "not docker"   # quick run without docker
 
 The tests also check that `hosts/` and `manifest.json.example` describe the same
 manifest, that the examples in [Manifest](Manifest) are valid, and that every manifest
-key and
-environment variable is documented.
+key and environment variable is documented.
 
 ## Editing the wiki
 
