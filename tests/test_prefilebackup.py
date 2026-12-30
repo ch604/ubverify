@@ -109,6 +109,7 @@ def test_inventory_is_private_and_the_template_wins(tmp_path):
     assert restore["hardware"] == "proxmox-vm"
     assert restore["stacks"] == []
     assert restore["hostname"]
+    assert restore["distro"]
     users = json.loads((inventory / "users.json").read_text())
     assert "root" in [u["name"] for u in users["service"]]
     assert {"name": "root", "gid": 0} in users["groups"]

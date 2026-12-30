@@ -247,6 +247,11 @@ The backup tree mirrors absolute paths without the leading slash (`/opt/foo` →
 3. **Docker data:** if `/var/lib/docker` was backed up, restore only `volumes/` (named
    volumes) and let the images be pulled again by the compose files. Restoring
    `overlay2/` across Engine versions produces layer mismatches.
+   Portainer-deployed stacks have no compose file under `/opt`. Theirs are in the
+   Portainer server's data volume, under `compose/<stack id>/`; `docker.txt` shows which
+   id belongs to which project. See [Portainer
+   stacks](Urbackup-Prefile#portainer-stacks). Restore that volume before first starting
+   Portainer.
 4. **Portainer:** if Portainer is only a viewer, start it after the stacks or not at
    all. If it owns the stack definitions, restore its data volume (or database) from the
    backup, start it, and confirm the stacks list matches `restore.json`. If stacks are

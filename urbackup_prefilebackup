@@ -229,7 +229,7 @@ inventory_nonpkg() {
 		echo "## $dir"
 		find "$dir/" -mindepth 1 -maxdepth 1 | sort || status=1
 	done
-	run_section "snap" snap list || status=1
+	run_section "snap" snap list 2>/dev/null || status=1
 	run_section "flatpak" flatpak list --app || status=1
 	return "$status"
 }
@@ -284,7 +284,7 @@ EOF
 # detected machine values, overridden by any key set in INVENTORY_TEMPLATE
 inventory_restore() {
 	python3 - "$INVENTORY_TEMPLATE" << 'EOF'
-import json, os, platform, socket, subprocess, sys
+import json, os, platform, shlex, socket, subprocess, sys
 
 
 def output(*command):
@@ -301,9 +301,11 @@ data = {
     "boot": "uefi" if os.path.isdir("/sys/firmware/efi") else "bios",
 }
 try:
-    release = platform.freedesktop_os_release()
+    with open("/etc/os-release") as f:
+        pairs = (line.strip().split("=", 1) for line in f if "=" in line)
+        release = {key: "".join(shlex.split(value)) for key, value in pairs}
     data["distro"] = f"{release['NAME']} {release.get('VERSION_ID', '')}".strip()
-except OSError:
+except (OSError, KeyError, ValueError):
     pass
 if virt := output("systemd-detect-virt"):
     data["hardware"] = "physical" if virt == "none" else virt
