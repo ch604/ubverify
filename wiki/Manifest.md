@@ -1,6 +1,7 @@
 # `manifest.json` reference
 
-`ubverify.py` reads this manifest to know what a good backup looks like for each UrBackup
+`ubverify.py` reads this manifest to know what a good backup looks like for each
+UrBackup
 client. It is a plain JSON file with **strict validation**: unknown keys, wrong types,
 non-array list fields and non-relative glob patterns are all rejected with a message,
 and the run stops with exit status `2`. Nothing is coerced or rewritten; if the manifest
@@ -9,7 +10,8 @@ is wrong, the verifier says so instead of guessing.
 Where it lives, in order of precedence:
 
 1. `--manifest PATH` on the command line
-2. the `MANIFEST` environment variable (`/opt/ubverify/manifest.json` in the compose file)
+2. the `MANIFEST` environment variable (`/opt/ubverify/manifest.json` in the compose
+file)
 3. `/opt/ubverify/manifest.json` (default)
 
 ## Two layouts
@@ -156,9 +158,10 @@ which image:
 | `<name>.test_image` | no | Image for the restore drill of this database. Default: `images.<type>`. Not allowed for `sqlite`. |
 | `<name>.prefix` | no | Start of the dump's file name, when it differs from the name. |
 
-- The name (or `prefix`) must be the whole file name up to the timestamp: `immich-db` finds
+- The name (or `prefix`) must be the whole file name up to the timestamp: `immich-db`
+  finds
   `immich-db.<timestamp>.psql`, but not `immich-db-old.<timestamp>.psql`. With
-  [`urbackup_prefilebackup`](urbackup_prefilebackup.md) that is the container name, or for
+  [`urbackup_prefilebackup`](Urbackup-Prefile) that is the container name, or for
   SQLite the path with `/` and `.` replaced by `_`.
 - Every listed database must have a dump; a missing one **fails** and the message shows
   the names that were found.
@@ -168,7 +171,8 @@ which image:
 - For `test_image`, use the major version the database runs on, or a newer one. A dump
   from a newer version may not restore into an older one.
 
-**Names and globs can be combined.** The globs then cover only the files that do not belong
+**Names and globs can be combined.** The globs then cover only the files that do not
+belong
 to a named database, so you can list just the databases that need their own image. Old
 dumps matched by a glob are still checked, and fail once they are older than
 `dump_max_age_days`:
@@ -327,7 +331,10 @@ docker exec -ti ubverify sh -lc 'find /backups/host-a -maxdepth 4 | head -50'
 
 ## Complete example
 
-[`manifest.json.example`](manifest.json.example) is a complete single-file manifest, and
-[`hosts/`](hosts) is the same manifest as a directory. To use the directory, set
+[`manifest.json.example`](https://github.com/ch604/ubverify/blob/main/manifest.json.example)
+is a complete single-file manifest, and
+[`hosts/`](https://github.com/ch604/ubverify/tree/main/hosts) is the same manifest as a
+directory. To use the directory, set
 `MANIFEST=/opt/ubverify/hosts` and mount it at that path; both are prepared as comments
-in [`docker-compose.yml`](docker-compose.yml).
+in
+[`docker-compose.yml`](https://github.com/ch604/ubverify/blob/main/docker-compose.yml).

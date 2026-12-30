@@ -9,6 +9,11 @@ import pytest
 import ubcommon as ub
 
 REPO = Path(__file__).parent.parent
+WIKI = REPO / "wiki"
+
+
+def wiki_page(name):
+    return (WIKI / f"{name}.md").read_text()
 
 
 @pytest.mark.parametrize(
@@ -342,7 +347,8 @@ def test_ntfy_failure_is_logged_not_raised(monkeypatch, capsys):
 
 
 def test_documented_manifests_are_valid(tmp_path):
-    docs = "".join((REPO / f).read_text() for f in ("README.md", "manifest.md"))
+    pages = ("Quick-Start", "Manifest")
+    docs = (REPO / "README.md").read_text() + "".join(map(wiki_page, pages))
     blocks = re.findall(r"```json\n\s*(\{.*?)```", docs, re.DOTALL)
     assert blocks
     for block in blocks:
@@ -360,7 +366,7 @@ def test_sample_layouts_are_equivalent():
 
 
 def test_every_manifest_key_is_documented_and_in_the_sample():
-    docs = (REPO / "manifest.md").read_text()
+    docs = wiki_page("Manifest")
     sample = (REPO / "manifest.json.example").read_text()
     for key in ub.SECTION_KEYS:
         assert f"| `{key}" in docs
@@ -368,9 +374,9 @@ def test_every_manifest_key_is_documented_and_in_the_sample():
 
 
 def test_every_environment_variable_is_documented():
-    readme = (REPO / "README.md").read_text()
+    docs = wiki_page("Configuration")
     for source in ("ubcommon.py", "ubnotify.py", "ubverify.py"):
         for name in re.findall(
             r'environ\.get\(\s*"(\w+)"', (REPO / source).read_text()
         ):
-            assert f"`{name}`" in readme, name
+            assert f"`{name}`" in docs, name

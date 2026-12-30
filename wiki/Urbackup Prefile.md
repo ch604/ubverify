@@ -38,7 +38,7 @@ Depending on what else the client backs up, the directory may be stored as
 `home/db-backups/` instead; adjust the patterns to match.
 
 To check only certain databases (e.g. to ignore dumps for containers no longer in use),
-use `<name>` from the file name to list them [by name](manifest.md#dumps-by-name)
+use `<name>` from the file name to list them [by name](Manifest#dumps-by-name)
 instead of with a pattern.
 
 The newest `RETENTION` dumps (default 5) of each name are kept. A failed dump is logged

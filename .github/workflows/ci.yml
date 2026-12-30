@@ -44,6 +44,36 @@ jobs:
       - name: Tests, including real restore drills
         run: pytest
 
+  # wiki/ is the source of the GitHub wiki; edits made on the wiki itself are
+  # overwritten by this job
+  publish-wiki:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [lint, test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: publish-wiki
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ${{ github.repository }}.wiki
+          path: .wiki-remote
+      - name: Mirror wiki/ to the wiki repository
+        run: |
+          rsync -a --delete --exclude=.git wiki/ .wiki-remote/
+          cd .wiki-remote
+          git add -A
+          if git diff --cached --quiet; then
+            echo "wiki is up to date"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Sync from ${GITHUB_SHA}"
+          git push
+
   container-build:
     needs: [lint, test]
     runs-on: ubuntu-latest
