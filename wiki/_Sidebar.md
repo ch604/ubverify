@@ -15,6 +15,7 @@
   - [Notifications](Notifications)
 - **Running it**
   - [CLI usage](CLI-Usage)
+  - [Restore runbook](Restores)
   - [Troubleshooting](Troubleshooting)
   - [Trust boundaries and limitations](Trust-Boundaries)
 - **Extras**

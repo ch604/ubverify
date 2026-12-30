@@ -1,4 +1,5 @@
 #!/bin/bash
+# shellcheck disable=SC2329
 # script run before urbackup file backup
 # output will be logged to urbackup log
 # nonzero return code will cause backup to fail
@@ -8,6 +9,7 @@
 #   $3 - file backup group
 
 # back up containerized psql/sql, and dump sqlite dbs to a backup location.
+# then write an inventory of this machine, to rebuild it from.
 
 PGSQL_CONTAINERS=()
 declare -A PGSQL_ARGS
@@ -16,6 +18,14 @@ MARIADB_CONTAINERS=()
 declare -A MARIADB_ARGS
 
 SQLITE_PATHS=()
+
+# accounts below uid 1000 whose ids must survive a restore
+SERVICE_ACCOUNTS=()
+
+# set to "" to write no inventory
+INVENTORY_LOCATION="/home/restore-inventory"
+# optional hand-written part of restore.json
+INVENTORY_TEMPLATE="/usr/local/etc/urbackup/restore.template.json"
 
 BACKUP_LOCATION="/home/db-backups"
 STARTTIME=$(date -u -Iseconds)
@@ -108,11 +118,240 @@ rotate_backup() {
 	done
 }
 
+# usage: run_section TITLE COMMAND [ARGS...]
+# print the output of a command under a title, if the command is installed
+run_section() {
+	local title="$1"
+	shift
+	command -v "$1" > /dev/null || return 0
+	echo "## $title"
+	timeout 60 "$@"
+}
+
+# the packages someone asked for, not their dependencies
+inventory_packages() {
+	if command -v apt-mark > /dev/null; then
+		apt-mark showmanual | sort
+	elif command -v dnf > /dev/null; then
+		# installed packages only, so no repository is contacted
+		timeout 300 dnf -q --disablerepo='*' repoquery --userinstalled \
+			--qf '%{name}\n' | sed '/^$/d' | sort -u
+	elif command -v yum > /dev/null; then
+		yum_user_packages /var/lib/yum/yumdb
+	fi
+}
+
+# usage: yum_user_packages YUMDB
+# yum 3 has no command for this; its database has one directory per package,
+# named <checksum>-<name>-<version>-<release>-<arch>
+yum_user_packages() {
+	local reason dir
+	[[ -d "$1" ]] || return 1
+	for reason in "$1"/*/*/reason; do
+		[[ -f "$reason" && "$(< "$reason")" == "user" ]] || continue
+		dir="${reason%/reason}"
+		dir="${dir##*/}"
+		dir="${dir#*-}"
+		echo "${dir%-*-*-*}"
+	done | sort -u
+}
+
+inventory_docker() {
+	local status=0
+	run_section "compose projects" docker compose ls --all || status=1
+	run_section "images" docker image ls || status=1
+	run_section "volumes" docker volume ls || status=1
+	return "$status"
+}
+
+inventory_systemd() {
+	command -v systemctl > /dev/null || return 0
+	systemctl list-unit-files --state=enabled --no-pager
+}
+
+inventory_network() {
+	local status=0
+	run_section "addresses" ip -brief addr || status=1
+	run_section "routes" ip route || status=1
+	run_section "nftables" nft list ruleset || status=1
+	run_section "ufw" ufw status verbose || status=1
+	# firewall-cmd fails when firewalld is installed but not running
+	if firewall-cmd --state > /dev/null 2>&1; then
+		run_section "firewalld zones" firewall-cmd --list-all-zones || status=1
+		run_section "firewalld direct rules" \
+			firewall-cmd --direct --get-all-rules || status=1
+	fi
+	csf_inventory || status=1
+	return "$status"
+}
+
+# the csf rules, port settings, allow list and hooks (such as the one for docker)
+csf_inventory() {
+	local file status=0
+	command -v csf > /dev/null || return 0
+	if [[ ! -e /etc/csf/csf.disable ]]; then
+		run_section "csf rules" csf -l || status=1
+	fi
+	if [[ -f /etc/csf/csf.conf ]]; then
+		echo "## /etc/csf/csf.conf (ports)"
+		grep -E '^(TESTING|DOCKER[A-Z0-9_]*|(TCP|UDP)6?_(IN|OUT)) *=' /etc/csf/csf.conf
+	fi
+	for file in /etc/csf/csf.allow \
+		/etc/csf/csf{pre,post}.sh \
+		/usr/local/csf/bin/csf{pre,post}.sh \
+		/usr/local/include/csf/{pre,post}.d/*; do
+		[[ -f "$file" ]] || continue
+		echo "## $file"
+		cat "$file" || status=1
+	done
+	return "$status"
+}
+
+inventory_nonpkg() {
+	local dir status=0
+	for dir in /usr/local/bin /opt/*/bin; do
+		[[ -d "$dir" ]] || continue
+		echo "## $dir"
+		find "$dir/" -mindepth 1 -maxdepth 1 | sort || status=1
+	done
+	run_section "snap" snap list || status=1
+	run_section "flatpak" flatpak list --app || status=1
+	return "$status"
+}
+
+# login and service accounts, without password hashes
+inventory_users() {
+	python3 - "${SERVICE_ACCOUNTS[@]}" << 'EOF'
+import grp, json, pwd, sys
+
+try:
+    with open("/etc/shadow") as f:
+        hashes = dict(line.split(":")[:2] for line in f if ":" in line)
+except OSError:
+    hashes = {}
+
+result = {"login": [], "service": [], "groups": []}
+gids = set()
+for user in pwd.getpwall():
+    named = user.pw_name in sys.argv[1:]
+    if not (named or 1000 <= user.pw_uid < 65534):
+        continue
+    member_of = [g for g in grp.getgrall() if user.pw_name in g.gr_mem]
+    entry = {
+        "name": user.pw_name,
+        "uid": user.pw_uid,
+        "gid": user.pw_gid,
+        "groups": sorted(g.gr_name for g in member_of),
+        "home": user.pw_dir,
+        "shell": user.pw_shell,
+    }
+    gids.update([user.pw_gid], (g.gr_gid for g in member_of))
+    if named or user.pw_shell.endswith(("/nologin", "/false")):
+        result["service"].append(entry)
+    else:
+        secret = hashes.get(user.pw_name)
+        if secret is None:
+            entry["password"] = "unknown"
+        elif not secret:
+            entry["password"] = "empty"
+        else:
+            entry["password"] = "locked" if secret[0] in "!*" else "set"
+        result["login"].append(entry)
+for gid in sorted(gids):
+    try:
+        result["groups"].append({"name": grp.getgrgid(gid).gr_name, "gid": gid})
+    except KeyError:
+        pass
+print(json.dumps(result, indent=2))
+EOF
+}
+
+# detected machine values, overridden by any key set in INVENTORY_TEMPLATE
+inventory_restore() {
+	python3 - "$INVENTORY_TEMPLATE" << 'EOF'
+import json, os, platform, socket, subprocess, sys
+
+
+def output(*command):
+    try:
+        run = subprocess.run(command, capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return run.stdout.strip()
+
+
+data = {
+    "hostname": socket.gethostname(),
+    "arch": output("dpkg", "--print-architecture") or platform.machine(),
+    "boot": "uefi" if os.path.isdir("/sys/firmware/efi") else "bios",
+}
+try:
+    release = platform.freedesktop_os_release()
+    data["distro"] = f"{release['NAME']} {release.get('VERSION_ID', '')}".strip()
+except OSError:
+    pass
+if virt := output("systemd-detect-virt"):
+    data["hardware"] = "physical" if virt == "none" else virt
+kinds = "ext4,xfs,btrfs,zfs,vfat"
+if mounts := output("findmnt", "-rn", "-t", kinds, "-o", "TARGET"):
+    data["disks"] = sorted(
+        m for m in mounts.splitlines() if not m.startswith(("/snap/", "/var/snap/"))
+    )
+routes = json.loads(output("ip", "-j", "-4", "route", "show", "default") or "[]")
+if routes:
+    device, gateway = routes[0].get("dev"), routes[0].get("gateway")
+    links = json.loads(output("ip", "-j", "-4", "addr", "show", "dev", device) or "[]")
+    addresses = [a for link in links for a in link.get("addr_info", [])]
+    if addresses:
+        data["network"] = {
+            "mode": "dhcp" if routes[0].get("protocol") == "dhcp" else "static",
+            "address": f"{addresses[0]['local']}/{addresses[0]['prefixlen']}",
+            "gateway": gateway,
+        }
+
+if os.path.exists(sys.argv[1]):
+    with open(sys.argv[1]) as f:
+        data.update(json.load(f))
+print(json.dumps(data, indent=2))
+EOF
+}
+
+# usage: write_inventory FILE FUNCTION
+# a file that could not be collected completely is left out of the backup
+write_inventory() {
+	local target="${INVENTORY_LOCATION:?}/$1"
+	# remove the last run's copy first, so a stale file never passes as current
+	rm -f "${target:?}" "${target:?}.tmp"
+	if ! (umask 077 && "$2" > "$target.tmp"); then
+		echo "could not collect $1, leaving it out"
+		rm -f "${target:?}.tmp"
+	elif [[ -s "$target.tmp" ]]; then
+		mv "$target.tmp" "$target"
+	else
+		rm -f "${target:?}.tmp"
+	fi
+}
+
+backup_inventory() {
+	[[ -n "$INVENTORY_LOCATION" ]] || return 0
+	echo "writing restore inventory to $INVENTORY_LOCATION"
+	# shellcheck disable=SC2174
+	mkdir -m700 -p "$INVENTORY_LOCATION" || return
+	write_inventory restore.json inventory_restore
+	write_inventory packages.txt inventory_packages
+	write_inventory users.json inventory_users
+	write_inventory docker.txt inventory_docker
+	write_inventory systemd.txt inventory_systemd
+	write_inventory network.txt inventory_network
+	write_inventory nonpkg.txt inventory_nonpkg
+}
+
 echo "Starting prefilebackup script"
 # shellcheck disable=SC2174
 mkdir -m700 -p "$BACKUP_LOCATION"
 backup_pgsql
 backup_maria
 backup_sqlite
+backup_inventory
 echo "Finished prefilebackup script"
 exit 0

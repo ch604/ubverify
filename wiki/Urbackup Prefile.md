@@ -1,7 +1,8 @@
 # urbackup_prefilebackup Script
 
 This is the script I use for urbackup to back up containerized psql/sql, and dump sqlite
-dbs to a backup location. Provided in case it proves useful to someone.
+dbs to a backup location, and to write a [restore inventory](#restore-inventory) of the
+machine. Provided in case it proves useful to someone.
 
 ## Usage
 
@@ -13,8 +14,11 @@ file as needed for your server, and make it executable:
 chmod 700 /usr/local/etc/urbackup/prefilebackup
 ```
 
-The client needs `docker`, also for SQLite. Include the dump directory
-(`BACKUP_LOCATION`, by default `/home/db-backups`) in the directories UrBackup backs up.
+The client needs `docker` for the database dumps, and `python3` for the inventory.
+Include the dump directory (`BACKUP_LOCATION`, by default `/home/db-backups`) and the
+inventory directory (`INVENTORY_LOCATION`, by default `/home/restore-inventory`) in the
+directories UrBackup backs up, as well as supporting firewall files; `/etc/csf`, `/etc/firewalld`,
+`/etc/ufw`, `/usr/local/csf/bin` if there are any csfpost hooks stored there, etc.
 
 | Array name | Usage | Purpose |
 | --- | --- | --- |
@@ -52,6 +56,81 @@ distributions is too old for the schema of newer applications. Old versions even
 successfully after writing an incomplete dump. The container mounts the directory of the
 database, not just the file, since recent writes can be in a `-wal` file next to it. Pin
 `SQLITE_IMAGE` to a specific tag if you want the same version on every client.
+
+## Restore inventory
+
+After the dumps, the script records what a file backup cannot show: what was installed,
+which accounts existed and which services were enabled. The
+[restore runbook](Restores) uses these files to rebuild the machine.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| INVENTORY_LOCATION | `/home/restore-inventory` | Where to write. Set to `""` to write no inventory. |
+| INVENTORY_TEMPLATE | `/usr/local/etc/urbackup/restore.template.json` | Hand-written part of `restore.json`. Optional. |
+| SERVICE_ACCOUNTS | `()` | Account names below uid 1000 to record, such as a container's `PUID` user. |
+
+Include `INVENTORY_LOCATION` in the directories UrBackup backs up.
+
+| File | Content |
+| --- | --- |
+| `restore.json` | hostname, distro, architecture, hardware, disks, boot mode, network, plus your template |
+| `packages.txt` | packages installed on request, from `apt`, `dnf` or `yum` |
+| `users.json` | accounts with uid 1000 and up, `SERVICE_ACCOUNTS`, and their groups |
+| `docker.txt` | compose projects, images and volumes |
+| `systemd.txt` | enabled unit files |
+| `network.txt` | addresses, routes, and nftables, ufw, firewalld and csf rules |
+| `nonpkg.txt` | files in `/usr/local/bin` and `/opt/*/bin`, snap and flatpak lists |
+
+The files are readable by root only and hold no password hashes. They do describe your
+accounts, network and firewall, so protect the backups accordingly.
+
+Each run removes the previous files first. A file that cannot be collected is left out
+and logged, without failing the backup. So is a file with nothing to record, such as
+`packages.txt` on a host without apt. `restore.json` is left out if the template is not
+valid JSON.
+
+### Firewalls
+
+Whichever of nftables, ufw, firewalld and csf is installed is recorded. firewalld is
+skipped when it is not running. For csf, `network.txt` also holds the port settings,
+`csf.allow` and the `csfpre.sh` and `csfpost.sh` hooks, such as one that re-adds
+Docker's rules.
+
+This is a record to read, not a copy to restore from. Include the configuration in the
+directories UrBackup backs up: `/etc/ufw`, `/etc/firewalld`, or `/etc/csf` with the
+directory holding your hook scripts.
+
+### The template
+
+Write down what cannot be detected. A key set here replaces the detected value of the
+same name, including the whole `network` object.
+
+```json
+{
+  "install_source": "proxmox template 9000",
+  "stacks": [
+    { "name": "wiki", "path": "/opt/wiki", "depends_on": ["wiki-db"] }
+  ],
+  "ingress": { "nginx": true, "public": ["wiki.example.org"] },
+  "acceptance": ["curl -fsS https://wiki.example.org returns 200"]
+}
+```
+
+### Checking it in the manifest
+
+Require the files this host should have, so a backup without them fails verification:
+
+```json
+"required": [
+  "home/restore-inventory/restore.json",
+  "home/restore-inventory/users.json",
+  "home/restore-inventory/packages.txt"
+]
+```
+
+Use `restore-inventory/...` if UrBackup stores the directory without `home/`. A
+`required` list in a host section replaces the one in `defaults`, so restate any
+patterns you still want.
 
 ## Example setup
 
